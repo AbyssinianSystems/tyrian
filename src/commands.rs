@@ -5,11 +5,12 @@
 //! needs no selection. `tyrian.select_layer` picks the one a person works on, for the window.
 
 use crate::layers::{Entry, Layers};
-use abyss_hadal_core::{AppCommands, Args, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
+use abyss_hadal_core::{AppCommands, Args, Choice, Choices, CommandError, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, Content};
 use design_tokens::Rgba;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpec {
@@ -18,6 +19,34 @@ fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpe
 
 fn layer() -> ParamSpec {
     ParamSpec::required("layer", ParamKind::Int { min: Some(1), max: None }, "The layer's id: 1 is the opened image")
+}
+
+/// The list of a document's layers and groups by name ([`choices`]).
+const LAYERS: &str = "tyrian.layers";
+
+/// The values of the list named `source`, for the forms of our commands. The selected layer is picked.
+pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
+    if source != LAYERS {
+        return Choices::default();
+    }
+    let value = |e: &Entry| Value::Int(i64::try_from(e.layer.id.0).expect("ids count up from 1"));
+    let rows = layers.rows();
+    let mut names = HashMap::<&str, usize>::new();
+    for r in &rows {
+        *names.entry(&r.entry.name).or_default() += 1;
+    }
+    // A name that is there twice says where it is in the Layers panel, whose rows these are.
+    let label = |i: usize, name: &str| if names[name] > 1 { format!("{name} (row {})", i + 1) } else { name.into() };
+    let list = rows.iter().enumerate().map(|(i, r)| Choice { value: value(r.entry), label: label(i, &r.entry.name) }).collect();
+    Choices { list, picked: layers.selected().map(value) }
+}
+
+/// Without a layer there is none to name.
+fn has_layers(ctx: &Context) -> Result<(), CommandError> {
+    match ctx.active_doc().and_then(|d| d.state_as::<Layers>()) {
+        Some(l) if l.entries().is_empty() => Err(CommandError::Failed("this document has no layers".into())),
+        _ => Ok(()),
+    }
 }
 
 fn name() -> ParamSpec {
@@ -95,8 +124,9 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             change(ctx, |l| l.add(fill, a.text("name"), a.int("above"), a.int("group")).map(drop))
         },
     );
-    r.register(
-        edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
+    r.register_when(
+        edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer().choices(LAYERS)),
+        has_layers,
         |ctx, a| change(ctx, |l| l.remove(a.int("layer"))),
     );
     r.register(
