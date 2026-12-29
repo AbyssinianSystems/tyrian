@@ -13,13 +13,17 @@
 use crate::kept;
 use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
 use crate::painting::{Moments, Pictures, Place, Strokes, changes, for_mask};
-use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, Kept, LiveStroke, PortEngine, Pyramid};
+use crate::thumbnails::{Subject, picture};
+use abyss_hadal_core::{
+    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, Kept, LiveStroke, PortEngine, Pyramid, Thumbnail, Thumbnails,
+};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_image_host::{ImageData, ImageHost};
 use abyss_hadal_port_raster::{
     ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, LayerTiles, Plane, RasterClient, RasterDoc, RasterPort, Rect, TILE,
     tile_grid, tiles_under,
 };
+use brush_model::commands::Target;
 use brush_model::{Setup, Stroke};
 use colour_convert::ToSrgb;
 use cpu_pool::{Pool, Priority};
@@ -91,6 +95,8 @@ struct Held {
     stale: BTreeSet<(u32, u32)>,
     /// What the canvas shows. The shell gets snapshots, which share the tiles.
     pixels: Option<Pyramid>,
+    /// The picture of each layer and mask, with what it was made from.
+    thumbnails: BTreeMap<Place, (Subject, Thumbnail)>,
 }
 
 /// A stroke under way, as the adapter has it.
@@ -198,6 +204,7 @@ impl RasterEngine {
             moments: Moments::default(),
             stale: BTreeSet::new(),
             pixels: None,
+            thumbnails: BTreeMap::new(),
         })
     }
 
@@ -238,6 +245,12 @@ impl RasterEngine {
                 docs.refuse_stroke(live.id);
             }
             return Err(e.why);
+        }
+        // Not while a stroke is under way: that would hold up the canvas.
+        if held.open.is_none()
+            && let Some(thumbnails) = held.new_thumbnails(want)
+        {
+            docs.set_thumbnails(id, thumbnails);
         }
         if held.stale.is_empty() {
             return Ok(());
@@ -320,6 +333,32 @@ impl Held {
             self.open = None;
         }
         done
+    }
+
+    /// The pictures of all layers and masks, if any is not as it was. Only those that changed are made.
+    fn new_thumbnails(&mut self, want: &Layers) -> Option<Thumbnails> {
+        let graph = self.doc.as_ref()?.graph();
+        let subject = |place: Place| {
+            let layer = graph.layer(place.0)?;
+            let offset = layer.offset(place.1)?;
+            let (outside, inverted) = (layer.outside(place.1).unwrap_or(0.0), place.1 != Plane::Pixels && is_mask_inverted(layer));
+            Some((place, Subject { plane: place.1, tiles: self.tiles(place), offset, outside, inverted }))
+        };
+        let subjects: Vec<_> = want.places().filter_map(|(place, _)| subject(place)).collect();
+        let mut had = std::mem::take(&mut self.thumbnails);
+        let mut changed = false;
+        for (place, subject) in subjects {
+            let kept = had.remove(&place).filter(|(of, _)| of.is_same(&subject));
+            let made = kept.unwrap_or_else(|| {
+                changed = true;
+                let shown = picture(&subject, (self.spec.width, self.spec.height), self.spec.depth, &self.to_srgb);
+                (subject, shown)
+            });
+            self.thumbnails.insert(place, made);
+        }
+        // What is left belongs to layers and masks that are gone.
+        let target = |(layer, plane): Place| Target { layer: layer.0, mask: if let Plane::Mask(id) = plane { Some(id) } else { None } };
+        (changed || !had.is_empty()).then(|| self.thumbnails.iter().map(|(place, (_, t))| (target(*place), t.clone())).collect())
     }
 
     /// The tiles of a layer or a mask as `doc` has them.

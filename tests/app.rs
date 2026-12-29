@@ -6,13 +6,14 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
-use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Job, Shell, Value};
+use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Job, Shell, Thumbnail, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec, ImagePort};
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, ColorSpace, Depth, DocSpec, LayerId, Plane, RasterPort, Reply, Request, TILE};
 use abyss_hadal_port_raster_conformance::reference::{Tiles, composite, unpremultiply};
 use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian, blend_modes};
 use brush_model::Point;
+use brush_model::commands::Target;
 use port_harness::adapter::{Handler, RequestCtx};
 use port_harness::supervisor::Launch;
 use port_harness::{Hello, PortError};
@@ -676,6 +677,104 @@ fn a_stroke_on_the_canvas_is_the_same_as_its_command() {
     let recorded = s.history().0.last().unwrap().invocation.clone();
     other.run(&recorded).unwrap();
     assert!(shown(&other) == shown(&s));
+}
+
+/// What the Layers panel shows of a layer, or of its mask.
+fn thumbnail(s: &Shell, layer: u64, mask: bool) -> Option<&Thumbnail> {
+    s.active_doc().unwrap().thumbnail(Target { layer, mask: mask.then_some(0) })
+}
+
+/// The thumbnail's pixel over canvas pixel (x, y).
+fn seen(s: &Shell, layer: u64, mask: bool, x: u32, y: u32) -> [u8; 4] {
+    let t = thumbnail(s, layer, mask).unwrap_or_else(|| panic!("layer {layer} has a thumbnail (mask: {mask})"));
+    let (w, h) = t.size();
+    assert_eq!((w, h), (64, 58), "the canvas's shape");
+    t.rgba()[(((y * h / H) * w + x * w / W) * 4) as usize..][..4].try_into().unwrap()
+}
+
+#[test]
+fn thumbnails_follow_what_is_painted() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let opened = thumbnail(&s, 1, false).unwrap().clone();
+    // In the middle of a see-through square. Blue is too rough to compare.
+    let ([r, g, _, a], want) = (seen(&s, 1, false, 140, 140), sample(140, 140).map(|v| (v >> 8) as u8));
+    assert!([(r, want[0]), (g, want[1]), (a, want[3])].iter().all(|(a, b)| a.abs_diff(*b) < 6), "the opened image: {r} {g} {a}");
+
+    run(&mut s, "tyrian.add_layer", &[]);
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#0000FF"))]);
+    assert!(thumbnail(&s, 2, false).unwrap().rgba().iter().all(|v| *v == 0), "nothing is on it yet");
+    assert_eq!(thumbnail(&s, 3, false), None, "a fill is a colour");
+
+    s.run(&stroke(2, RED, &points(9, 50.0))).unwrap();
+    assert_eq!((seen(&s, 2, false, 250, 50), seen(&s, 2, false, 250, 150)), ([255, 0, 0, 255], [0; 4]));
+    let painted = thumbnail(&s, 2, false).unwrap().clone();
+    s.run(&stroke(2, "size=40 hardness=1 mode=erase", &points(9, 50.0))).unwrap();
+    assert_eq!(seen(&s, 2, false, 250, 50), [0; 4]);
+
+    let same = |a: &Thumbnail, b: &Thumbnail| Arc::ptr_eq(a.rgba(), b.rgba());
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(thumbnail(&s, 2, false), Some(&painted));
+    run(&mut s, "tyrian.set_layer_opacity", &[("layer", Value::Int(2)), ("opacity", Value::Float(0.5))]);
+    run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(2)), ("visible", Value::Bool(false))]);
+    assert_eq!(seen(&s, 2, false, 250, 50), [255, 0, 0, 255], "without its opacity");
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(seen(&s, 2, false, 250, 50), [0; 4]);
+    run(&mut s, "history.redo", &[]);
+    assert_eq!(thumbnail(&s, 2, false), Some(&painted));
+    assert!(same(thumbnail(&s, 1, false).unwrap(), &opened), "a layer nothing happened to is not made again");
+
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(2))]);
+    assert_eq!(thumbnail(&s, 2, false), None);
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(thumbnail(&s, 2, false), Some(&painted));
+}
+
+#[test]
+fn a_thumbnail_waits_for_the_end_of_the_stroke() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_layer", &[]);
+    run(&mut s, "brush.use", &[("brush", text(RED))]);
+    let all = points(20, 50.0);
+    let jobs = s.begin_stroke(all[0], 1).unwrap();
+    finish(&mut s, jobs).unwrap();
+    let jobs = s.add_to_stroke(&all[1..]);
+    finish(&mut s, jobs).unwrap();
+    assert_eq!(seen(&s, 2, false, 250, 50), [0; 4]);
+    let (r, jobs) = s.end_stroke().unwrap();
+    r.unwrap();
+    finish(&mut s, jobs).unwrap();
+    assert_eq!(seen(&s, 2, false, 250, 50), [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_mask_has_a_thumbnail_too() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let layer = [("layer", Value::Int(1))];
+    assert_eq!(thumbnail(&s, 1, true), None);
+    run(&mut s, "tyrian.add_mask", &layer);
+    let pixels = thumbnail(&s, 1, false).unwrap().clone();
+    let at = |s: &Shell| [seen(s, 1, true, 250, 50), seen(s, 1, true, 250, 150)];
+    let (black, white) = ([0, 0, 0, 255], [255; 4]);
+    assert_eq!(at(&s), [white, white]);
+    s.run(&on_mask(1, "size=30 hardness=1 color=0,0,0", &points(9, 50.0))).unwrap();
+    assert_eq!(at(&s), [black, white]);
+    run(&mut s, "tyrian.invert_mask", &layer);
+    assert_eq!(at(&s), [white, black]);
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(at(&s), [black, white]);
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(at(&s), [white, white]);
+    assert_eq!(thumbnail(&s, 1, false), Some(&pixels), "the mask is not in the layer's own");
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(thumbnail(&s, 1, true), None);
 }
 
 #[test]
