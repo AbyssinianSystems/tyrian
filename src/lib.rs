@@ -4,7 +4,7 @@
 //! Tyrian, the raster editor of Hadal, behind the shell's [`App`] trait (hadal ADR-003).
 //!
 //! An image file opens as the bottom layer of a document. The document's state is its layers and
-//! groups with the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
+//! groups, their masks, and the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
 //! ([`RasterEngine`]); files are read and written through the image codec port.
 
 mod commands;
@@ -49,7 +49,7 @@ impl App for Tyrian {
 
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
-        2
+        3
     }
 
     fn commands(&self, r: &mut AppCommands<'_>) {

@@ -5,19 +5,22 @@
 //! pictures brushes name, and the tiles from before and after each stroke.
 
 use crate::Tyrian;
-use crate::layers::{Entry, Layers};
+use crate::layers::{Entry, Layers, MASK};
 use abyss_hadal_core::{DocState, Painter};
 use abyss_hadal_port_image_host::ImageHost;
-use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, TILE, TileEdit};
+use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
 use brush_model::commands::Target;
-use brush_model::{Brush, MAX_IMAGE_EDGE, Stroke};
+use brush_model::{Brush, MAX_IMAGE_EDGE, Mode, Setting, Setup, Stroke};
 use gpu_canvas::TILE_BYTES;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// The strokes on a layer, oldest first. Cheap to clone, and to compare with one it was cloned from:
+/// What strokes go on: the pixels of a layer, or its mask.
+pub(crate) type Place = (LayerId, Plane);
+
+/// The strokes on a layer or a mask, oldest first. Cheap to clone, and to compare with one it was cloned from:
 /// the shell does both for every engine request. The colours of their brushes are sRGB whatever the
 /// document's are.
 #[derive(Clone, Default)]
@@ -66,7 +69,24 @@ impl std::fmt::Debug for Strokes {
     }
 }
 
-/// Whether strokes go on this layer, or why not.
+/// How a mask's tiles take a stroke. Those of an inverted mask are read the other way round, so there the
+/// stroke is too: black still hides, and the eraser, which paints black, too.
+pub(crate) fn for_mask(mut setup: Setup, inverted: bool) -> Setup {
+    if inverted {
+        let b = &mut setup.brush;
+        if b.mode == Mode::Erase {
+            (b.mode, b.color, b.second_color) = (Mode::Paint, [0.0; 3], [0.0; 3]);
+        }
+        (b.color, b.second_color) = (b.color.map(|v| 1.0 - v), b.second_color.map(|v| 1.0 - v));
+        b.set(Setting::Brightness, -b.get(Setting::Brightness));
+        for d in b.drives.iter_mut().filter(|d| d.setting == Setting::Brightness) {
+            d.curve.0.iter_mut().for_each(|[_, y]| *y = -*y);
+        }
+    }
+    setup
+}
+
+/// Whether strokes go on this layer's pixels, or why not.
 fn paintable(e: &Entry) -> Result<(), String> {
     let what = match e.layer.content {
         Content::Pixels { .. } => return Ok(()),
@@ -78,11 +98,14 @@ fn paintable(e: &Entry) -> Result<(), String> {
 }
 
 impl Painter for Tyrian {
-    /// The selected layer.
+    /// The selected layer, or its mask.
     fn target(&self, doc: &dyn DocState) -> Result<Target, String> {
         let layers = doc.as_any().downcast_ref::<Layers>().ok_or("this is not a Tyrian document")?;
         let entry = layers.selected().ok_or("there is no layer to paint on")?;
-        paintable(entry)?;
+        let on_mask = layers.is_on_mask();
+        if !on_mask {
+            paintable(entry)?;
+        }
         // A stroke nobody sees is a mistake. `brush.stroke` itself allows it.
         let mut shown = Some(entry);
         while let Some(e) = shown {
@@ -91,17 +114,29 @@ impl Painter for Tyrian {
             }
             shown = e.layer.parent.and_then(|id| layers.entry(id.0));
         }
-        Ok(Target { layer: entry.layer.id.0, mask: None })
+        if on_mask && !entry.is_masked() {
+            return Err(format!("the mask of layer {} (`{}`) is off: switch it on to paint", entry.layer.id.0, entry.name));
+        }
+        Ok(Target { layer: entry.layer.id.0, mask: on_mask.then_some(0) })
     }
 
     fn paint(&self, doc: &mut dyn DocState, target: Target, stroke: Stroke) -> Result<(), String> {
         let layers = doc.as_any_mut().downcast_mut::<Layers>().ok_or("this is not a Tyrian document")?;
-        if target.mask.is_some() {
-            return Err("Tyrian cannot paint on masks yet".into());
-        }
-        paintable(layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?)?;
+        let entry = layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?;
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
-        layers.set(id, |e| e.strokes.push(stroke))
+        let Some(mask) = target.mask else {
+            paintable(entry)?;
+            return layers.set(id, |e| e.strokes.push(stroke));
+        };
+        if !entry.has_mask() || Plane::Mask(mask) != MASK {
+            return Err(format!("layer {id} (`{}`) has no mask {mask}", entry.name));
+        }
+        if stroke.setup.brush.mode == Mode::Behind {
+            return Err("a mask has nothing behind it: paint or erase on it".into());
+        }
+        let Stroke { setup, points } = stroke;
+        let stroke = Stroke { setup: for_mask(setup, entry.is_mask_inverted()), points };
+        layers.set(id, |e| e.mask_strokes.push(stroke))
     }
 }
 
@@ -155,9 +190,9 @@ fn read_grey(images: &ImageHost, path: &Path) -> Result<BrushImage, String> {
     Ok(BrushImage { width, height, px: px.into() })
 }
 
-/// A layer's tiles right after its first so many strokes. They share what did not change.
+/// The tiles of a layer or a mask right after its first so many strokes. They share what did not change.
 struct Moment {
-    layer: LayerId,
+    place: Place,
     strokes: Strokes,
     tiles: LayerTiles,
     /// What it holds that the moment before it did not.
@@ -175,9 +210,9 @@ pub(crate) struct Moments {
 const MAX_MOMENTS: usize = 512 << 20;
 
 impl Moments {
-    pub(crate) fn add(&mut self, layer: LayerId, strokes: Strokes, before: &LayerTiles, tiles: LayerTiles) {
+    pub(crate) fn add(&mut self, place: Place, strokes: Strokes, before: &LayerTiles, tiles: LayerTiles) {
         let bytes = changes(before, &tiles).iter().filter_map(|(_, t)| t.as_ref()).map(|t| t.len()).sum();
-        self.kept.push_back(Moment { layer, strokes, tiles, bytes });
+        self.kept.push_back(Moment { place, strokes, tiles, bytes });
         self.bytes += bytes;
         while self.bytes > MAX_MOMENTS && self.kept.len() > 1 {
             self.bytes -= self.kept.pop_front().map_or(0, |m| m.bytes);
@@ -185,8 +220,8 @@ impl Moments {
     }
 
     /// The latest moment on the way to `strokes`: how many of them it has, and its tiles.
-    pub(crate) fn nearest(&self, layer: LayerId, strokes: &Strokes) -> Option<(usize, &LayerTiles)> {
-        let on_the_way = self.kept.iter().filter(|m| m.layer == layer && strokes.starts_with(&m.strokes));
+    pub(crate) fn nearest(&self, place: Place, strokes: &Strokes) -> Option<(usize, &LayerTiles)> {
+        let on_the_way = self.kept.iter().filter(|m| m.place == place && strokes.starts_with(&m.strokes));
         on_the_way.max_by_key(|m| m.strokes.len()).map(|m| (m.strokes.len(), &m.tiles))
     }
 }
@@ -225,7 +260,7 @@ mod tests {
     #[test]
     fn the_oldest_moments_go_first() {
         let tile = |n: usize| -> LayerTiles { [((0, 0), vec![0; n].into())].into() };
-        let (none, layer) = (LayerTiles::new(), LayerId(1));
+        let (none, layer) = (LayerTiles::new(), (LayerId(1), Plane::Pixels));
         let mut m = Moments::default();
         for n in 1..=3 {
             m.add(layer, strokes(&[1, 2, 3]).first(n), &none, tile(MAX_MOMENTS / 5 * 2));
@@ -235,7 +270,8 @@ mod tests {
         assert_eq!(len(&m, layer, &[1, 2]), Some(2));
         assert_eq!(len(&m, layer, &[1, 2, 3, 4]), Some(3));
         assert_eq!(len(&m, layer, &[1, 2, 5]), Some(2), "another stroke after an undo");
-        assert_eq!(len(&m, LayerId(2), &[1, 2]), None);
+        assert_eq!(len(&m, (LayerId(2), Plane::Pixels), &[1, 2]), None);
+        assert_eq!(len(&m, (LayerId(1), MASK), &[1, 2]), None);
         m.add(layer, strokes(&[7]), &none, tile(MAX_MOMENTS * 2));
         assert_eq!((m.kept.len(), len(&m, layer, &[7])), (1, Some(1)), "the last one stays, however large");
     }

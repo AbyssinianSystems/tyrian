@@ -8,7 +8,7 @@ use crate::layers::{Entry, Layers};
 use abyss_hadal_core::{AppCommands, Args, Choice, Choices, CommandError, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
 use abyss_hadal_port_image_host::ImageHost;
-use abyss_hadal_port_raster::{BlendMode, Content};
+use abyss_hadal_port_raster::{BlendMode, Content, MaskStep};
 use design_tokens::Rgba;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -140,12 +140,13 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
         CommandSpec::new("tyrian.select_layer", "Select layer", Kind::View)
             .needs_document()
             .param(layer())
+            .param(ParamSpec::optional("mask", ParamKind::Bool, Value::Bool(false), "Paint on the layer's mask instead of its pixels"))
             .help("Picks the layer to work on in the window. Edits name their layer, so this is not part of the history"),
         |ctx, a| {
             let mut done = Ok(());
             // Not recorded, so there is nothing to take back.
             ctx.edit_active(|l: &mut Layers| {
-                done = l.select(a.int("layer"));
+                done = l.select(a.int("layer"), a.bool("mask"));
                 Box::new(|_| {})
             })?;
             done.map(|()| Effect::Done)
@@ -198,6 +199,42 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .param(layer())
             .param(ParamSpec::required("clip", ParamKind::Bool, "Whether it is clipped to the layer below")),
         |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip"))),
+    );
+    let mask = |id, title, help| edit(id, title, help).param(layer().choices(LAYERS));
+    r.register_when(
+        mask("tyrian.add_mask", "Add layer mask", "Adds a mask to a layer or a group. Black paint on it hides, white shows again"),
+        has_layers,
+        |ctx, a| change(ctx, |l| l.add_mask(a.int("layer"))),
+    );
+    r.register_when(
+        mask("tyrian.remove_mask", "Delete layer mask", "Deletes a layer's mask, so that the whole layer shows"),
+        has_layers,
+        |ctx, a| change(ctx, |l| l.remove_mask(a.int("layer"))),
+    );
+    r.register_when(
+        mask("tyrian.invert_mask", "Invert layer mask", "Shows what a layer's mask hides, and hides what it shows"),
+        has_layers,
+        |ctx, a| {
+            change(ctx, |l| {
+                l.set_mask(a.int("layer"), |m| {
+                    for step in &mut m.steps {
+                        if let MaskStep::Shape(s) = step {
+                            s.invert = !s.invert;
+                        }
+                    }
+                })
+            })
+        },
+    );
+    r.register_when(
+        mask(
+            "tyrian.set_mask_enabled",
+            "Switch layer mask on or off",
+            "Switches a layer's mask on or off, and keeps what is painted on it",
+        )
+        .param(ParamSpec::required("enabled", ParamKind::Bool, "Whether it hides anything")),
+        has_layers,
+        |ctx, a| change(ctx, |l| l.set_mask(a.int("layer"), |m| m.enabled = a.bool("enabled"))),
     );
 }
 
