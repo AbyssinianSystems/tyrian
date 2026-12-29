@@ -10,8 +10,8 @@
 //!
 //! Calls block, but the shell runs this on its own worker thread (hadal ADR-012).
 
-use crate::layers::{BACKGROUND, Layers};
-use crate::painting::{Moments, Pictures, Strokes, changes};
+use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
+use crate::painting::{Moments, Pictures, Place, Strokes, changes, for_mask};
 use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, LiveStroke, PortEngine, Pyramid};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_image_host::{ImageData, ImageHost};
@@ -80,9 +80,9 @@ struct Held {
     notice: Option<String>,
     /// `None` until the running adapter has the document.
     doc: Option<RasterDoc>,
-    /// The strokes in the tiles that `doc` has of each layer. A layer that is not in here has to be
-    /// looked at.
-    painted: BTreeMap<LayerId, Strokes>,
+    /// The strokes in the tiles that `doc` has of each layer and mask. One that is not in here has to
+    /// be looked at.
+    painted: BTreeMap<Place, Strokes>,
     /// The stroke that is open in `doc`.
     open: Option<Open>,
     moments: Moments,
@@ -95,7 +95,8 @@ struct Held {
 /// A stroke under way, as the adapter has it.
 struct Open {
     id: u64,
-    layer: LayerId,
+    place: Place,
+    /// As the document will have it.
     setup: Arc<Setup>,
     /// How many of its points the adapter has.
     sent: usize,
@@ -222,11 +223,11 @@ impl RasterEngine {
         if !deltas.is_empty() {
             let doc = held.doc.as_mut().expect("just set");
             let changed = block(rt, client.apply(doc, deltas));
-            held.painted.retain(|layer, _| graph.has_plane(*layer, Plane::Pixels));
+            held.painted.retain(|(layer, plane), _| graph.has_plane(*layer, *plane));
             held.settle(changed).map_err(failed)?;
         }
-        for e in want.entries().iter().filter(|e| graph.has_plane(e.layer.id, Plane::Pixels)) {
-            hand.bring_strokes(held, e.layer.id, &e.strokes)?;
+        for (place, strokes) in want.places() {
+            hand.bring_strokes(held, place, strokes)?;
         }
         if let Some(live) = live
             && let Err(e) = hand.follow(held, live)
@@ -302,7 +303,7 @@ impl Held {
 
     /// Whether `doc` has the strokes of every layer, besides one that is open.
     fn has_painted(&self, want: &Layers) -> bool {
-        want.entries().iter().all(|e| self.painted.get(&e.layer.id).map_or(e.strokes.is_empty(), |s| *s == e.strokes))
+        want.places().all(|(place, strokes)| self.painted.get(&place).map_or(strokes.is_empty(), |s| s == strokes))
     }
 
     /// Notes what an edit changed. Until the engine has answered, anything can have.
@@ -320,9 +321,9 @@ impl Held {
         done
     }
 
-    /// A layer's tiles as `doc` has them.
-    fn tiles(&self, layer: LayerId) -> LayerTiles {
-        self.doc.as_ref().and_then(|d| d.tiles(layer, Plane::Pixels)).cloned().unwrap_or_default()
+    /// The tiles of a layer or a mask as `doc` has them.
+    fn tiles(&self, (layer, plane): Place) -> LayerTiles {
+        self.doc.as_ref().and_then(|d| d.tiles(layer, plane)).cloned().unwrap_or_default()
     }
 }
 
@@ -335,7 +336,7 @@ struct Hand<'a> {
 }
 
 impl Hand<'_> {
-    /// Ends the open stroke, if there is one: for good if `want` has it as the next one on its layer, else
+    /// Ends the open stroke, if there is one: for good if `want` has it as the next one in its place, else
     /// it is taken back.
     fn close_stroke(&mut self, held: &mut Held, want: &Layers) -> Result<(), String> {
         let Some(open) = held.open.take() else {
@@ -346,23 +347,24 @@ impl Hand<'_> {
             }
             return Ok(());
         };
-        let layer = open.layer;
-        let before = held.painted.remove(&layer).unwrap_or_default();
-        let next = want.entry(layer.0).filter(|e| e.strokes.len() > before.len() && e.strokes.starts_with(&before));
-        let next = next.and_then(|e| Some((e.strokes.first(before.len() + 1), e.strokes.iter().nth(before.len())?)));
+        let place = open.place;
+        let before = held.painted.remove(&place).unwrap_or_default();
+        let next = want.places().find(|(p, _)| *p == place).map(|(_, s)| s);
+        let next = next.filter(|s| s.len() > before.len() && s.starts_with(&before));
+        let next = next.and_then(|s| Some((s.first(before.len() + 1), s.iter().nth(before.len())?)));
         // As many points as were sent, because they only ever get more.
         let next = next.filter(|(_, s)| s.setup == *open.setup && s.points.len() >= open.sent);
         let Some((strokes, stroke)) = next else {
             let changed = block(self.rt, self.client.cancel_stroke(held.doc()));
             held.settle(changed).map_err(failed)?;
-            held.painted.insert(layer, before);
+            held.painted.insert(place, before);
             return Ok(());
         };
-        let tiles = held.tiles(layer);
+        let tiles = held.tiles(place);
         let rest = &stroke.points[open.sent..];
         self.finish(held, rest).map_err(failed)?;
-        held.moments.add(layer, strokes.clone(), &tiles, held.tiles(layer));
-        held.painted.insert(layer, strokes);
+        held.moments.add(place, strokes.clone(), &tiles, held.tiles(place));
+        held.painted.insert(place, strokes);
         Ok(())
     }
 
@@ -376,47 +378,48 @@ impl Hand<'_> {
         held.settle(changed)
     }
 
-    fn begin(&mut self, held: &mut Held, layer: LayerId, setup: &Setup) -> Result<(), Refused> {
+    fn begin(&mut self, held: &mut Held, (layer, plane): Place, setup: &Setup) -> Result<(), Refused> {
         let images = self.pictures.of(&setup.brush, self.images)?;
         let mut setup = setup.clone();
-        if held.spec.color_space == ColorSpace::LinearSrgb {
+        // A mask holds no colours: a middle grey hides half in every document.
+        if held.spec.color_space == ColorSpace::LinearSrgb && plane == Plane::Pixels {
             setup.brush.color = setup.brush.color.map(to_linear);
             setup.brush.second_color = setup.brush.second_color.map(to_linear);
         }
-        let begun = block(self.rt, self.client.begin_stroke(held.doc(), layer, Plane::Pixels, setup, images));
+        let begun = block(self.rt, self.client.begin_stroke(held.doc(), layer, plane, setup, images));
         Ok(held.settle(begun.map(|()| vec![]))?)
     }
 
-    /// Gives a layer the pixels it has after `want`: from the nearest moment that is kept, or from the
-    /// opened image, and then by painting what is left.
-    fn bring_strokes(&mut self, held: &mut Held, layer: LayerId, want: &Strokes) -> Result<(), String> {
-        if held.painted.get(&layer) == Some(want) {
+    /// Gives a layer or a mask the tiles it has after `want`: from the nearest moment that is kept, or
+    /// from the opened image, and then by painting what is left.
+    fn bring_strokes(&mut self, held: &mut Held, place: Place, want: &Strokes) -> Result<(), String> {
+        if held.painted.get(&place) == Some(want) {
             return Ok(());
         }
         // Not known until all of this has worked.
-        let there = held.painted.remove(&layer).filter(|s| want.starts_with(s)).map(|s| s.len());
-        let kept = held.moments.nearest(layer, want);
+        let there = held.painted.remove(&place).filter(|s| want.starts_with(s)).map(|s| s.len());
+        let kept = held.moments.nearest(place, want);
         let from = match (there, kept) {
             (Some(there), kept) if kept.is_none_or(|(n, _)| n <= there) => there,
             (_, kept) => {
                 let nothing = LayerTiles::new();
-                let first = if layer == BACKGROUND { &held.background } else { &nothing };
+                let first = if place == (BACKGROUND, Plane::Pixels) { &held.background } else { &nothing };
                 let (from, tiles) = kept.unwrap_or((0, first));
-                let edits = changes(&held.tiles(layer), tiles);
+                let edits = changes(&held.tiles(place), tiles);
                 if !edits.is_empty() {
-                    let changed = block(self.rt, self.client.write_tiles(held.doc(), layer, Plane::Pixels, edits));
+                    let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, edits));
                     held.settle(changed).map_err(failed)?;
                 }
                 from
             }
         };
         for (i, Stroke { setup, points }) in want.iter().enumerate().skip(from) {
-            let tiles = held.tiles(layer);
-            self.begin(held, layer, setup)?;
+            let tiles = held.tiles(place);
+            self.begin(held, place, setup)?;
             self.finish(held, points).map_err(failed)?;
-            held.moments.add(layer, want.first(i + 1), &tiles, held.tiles(layer));
+            held.moments.add(place, want.first(i + 1), &tiles, held.tiles(place));
         }
-        held.painted.insert(layer, want.clone());
+        held.painted.insert(place, want.clone());
         Ok(())
     }
 
@@ -424,8 +427,11 @@ impl Hand<'_> {
     fn follow(&mut self, held: &mut Held, live: &LiveStroke) -> Result<(), Refused> {
         if held.open.is_none() {
             let layer = LayerId(live.target.layer);
-            self.begin(held, layer, &live.setup)?;
-            held.open = Some(Open { id: live.id, layer, setup: live.setup.clone(), sent: 0 });
+            let place = (layer, live.target.mask.map_or(Plane::Pixels, Plane::Mask));
+            let inverted = place.1 != Plane::Pixels && held.doc().graph().layer(layer).is_some_and(is_mask_inverted);
+            let setup = if inverted { Arc::new(for_mask(Setup::clone(&live.setup), true)) } else { live.setup.clone() };
+            self.begin(held, place, &setup)?;
+            held.open = Some(Open { id: live.id, place, setup, sent: 0 });
         }
         let Some(open) = &mut held.open else { return Ok(()) };
         let new = &live.points[open.sent..];

@@ -16,6 +16,7 @@ use brush_model::Point;
 use port_harness::adapter::{Handler, RequestCtx};
 use port_harness::supervisor::Launch;
 use port_harness::{Hello, PortError};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,6 +148,12 @@ fn check(s: &Shell, what: &str) {
 
 /// `got` holds the picture's pixels, with samples from 0 to `max`. Each may be one step off.
 fn compare(s: &Shell, what: &str, got: &[[f64; 4]], max: f64) {
+    compare_masked(s, what, got, max, &[]);
+}
+
+/// As [`compare`], for a document with strokes on its masks: `masks` has a layer's id, and what its mask
+/// shows of each of the picture's pixels, from 0 to 1.
+fn compare_masked(s: &Shell, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u64, &[f64])]) {
     let spec = DocSpec { width: W, height: H, depth: Depth::U16, color_space: ColorSpace::Srgb };
     let mut tiles = Tiles::default();
     for ty in 0..H.div_ceil(TILE) {
@@ -158,6 +165,17 @@ fn compare(s: &Shell, what: &str, got: &[[f64; 4]], max: f64) {
         }
     }
     let graph = layers(s).graph();
+    for (id, shows) in masks {
+        // The reference reads the tiles of an inverted mask the other way round.
+        let inverted = layers(s).entry(*id).unwrap().is_mask_inverted();
+        for (ty, tx) in (0..H.div_ceil(TILE)).flat_map(|ty| (0..W.div_ceil(TILE)).map(move |tx| (ty, tx))) {
+            let at = |i: u32| (tx * TILE + i % TILE, ty * TILE + i / TILE);
+            let px = (0..TILE * TILE).map(at).map(|(x, y)| if x < W && y < H { shows[(y * W + x) as usize] } else { 1.0 });
+            let px = px.map(|v| ((if inverted { 1.0 - v } else { v }) * 65535.0).round() as u16);
+            let bytes: Vec<u8> = px.flat_map(u16::to_ne_bytes).collect();
+            tiles.write(Depth::U16, LayerId(*id), Plane::Mask(0), (tx as i32, ty as i32), Some(&bytes));
+        }
+    }
     tiles.prune(&graph);
     let want = composite(&spec, &graph, &tiles);
     for (i, got) in got.iter().enumerate() {
@@ -801,8 +819,7 @@ fn a_layer_that_takes_no_strokes_says_why() {
             assert!(s.begin_stroke(at[0], 0).unwrap_err().contains(why));
         }
     }
-    let mask = stroke(1, RED, &at).arg("mask", Value::Int(0));
-    assert!(s.run(&mask).unwrap_err().to_string().contains("masks"));
+    assert!(s.run(&on_mask(1, RED, &at)).unwrap_err().to_string().contains("layer 1 (`Background`) has no mask 0"));
     run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(4))]);
     assert!((layers(&s).clone(), shown(&s)) == before);
     run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(3)), ("visible", Value::Bool(false))]);
@@ -856,4 +873,189 @@ fn a_brush_colour_looks_the_same_in_linear_light() {
     s.run(&stroke(1, "size=9 hardness=1 color=0.5,0.2,1", &[Point::new(1.0, 1.0, 0.0)])).unwrap();
     let got = pixel(&s, 0, 0);
     assert!(got.iter().zip([128, 51, 255, 255]).all(|(g, want)| g.abs_diff(want) <= 1), "{got:?}");
+    // A mask has no colours to convert: middle grey hides half.
+    run(&mut s, "tyrian.add_mask", &[("layer", Value::Int(1))]);
+    s.run(&on_mask(1, "size=9 hardness=1 color=0.5,0.5,0.5", &[Point::new(1.0, 1.0, 0.0)])).unwrap();
+    assert!(pixel(&s, 0, 0)[3].abs_diff(128) <= 1, "{:?}", pixel(&s, 0, 0));
+}
+
+fn on_mask(layer: u64, brush: &str, points: &[Point]) -> Invocation {
+    stroke(layer, brush, points).arg("mask", Value::Int(0))
+}
+
+/// How much of each pixel a stroke covers: the alpha it leaves on an empty 16-bit canvas.
+fn coverage(brush: &str, points: &[Point]) -> Vec<f64> {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell_with(Config { documents_dir: Some(d.path().join("state")), ..Config::default() });
+    let size = [("width", Value::Int(W.into())), ("height", Value::Int(H.into())), ("depth", Value::Int(16))];
+    run(&mut s, "tyrian.new", &size);
+    s.run(&stroke(1, brush, points)).unwrap();
+    deep(&export(&mut s, &d.path().join("alpha.png"))).iter().map(|px| px[3] / 65535.0).collect()
+}
+
+/// Goes over a mask with a value.
+fn paint_over(mask: &mut [f64], coverage: &[f64], value: f64) {
+    mask.iter_mut().zip(coverage).for_each(|(m, a)| *m = *m * (1.0 - a) + value * a);
+}
+
+#[test]
+fn masks_show_what_the_reference_shows_and_undo() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0C0"))]);
+    run(&mut s, "tyrian.add_group", &[]);
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#FF8800")), ("group", Value::Int(3))]);
+    run(&mut s, "tyrian.set_layer_blend", &[("layer", Value::Int(4)), ("mode", text("multiply"))]);
+
+    let soft = "size=80 hardness=0.3 opacity=0.8";
+    let at = |i: usize| points(9, [60.0, 100.0, 140.0, 180.0, 90.0][i]);
+    let covers: Vec<_> = (0..5).map(|i| coverage(soft, &at(i))).collect();
+    let brush = |more: &str| format!("{soft} {more}");
+    let layer = |id: &str, l: i64| cmd(id, &[("layer", Value::Int(l))]);
+    let enabled = |on| cmd("tyrian.set_mask_enabled", &[("layer", Value::Int(1)), ("enabled", Value::Bool(on))]);
+    let mut masks: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+    let mut states = vec![(layers(&s).clone(), shown(&s))];
+    let mut step = |s: &mut Shell, what: &str, edit: Invocation, masks: &BTreeMap<u64, Vec<f64>>| {
+        s.run(&edit).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let got: Vec<_> = shown(s).into_iter().map(|px| px.map(f64::from)).collect();
+        let list: Vec<_> = masks.iter().map(|(id, m)| (*id, &m[..])).collect();
+        compare_masked(s, what, &got, 255.0, &list);
+        states.push((layers(s).clone(), shown(s)));
+    };
+
+    // On a layer of pixels, a fill layer and a group.
+    for id in [1, 2, 3] {
+        masks.insert(id, vec![1.0; (W * H) as usize]);
+        step(&mut s, "a new mask hides nothing", layer("tyrian.add_mask", id as i64), &masks);
+        paint_over(masks.get_mut(&id).unwrap(), &covers[0], 0.0);
+        step(&mut s, "black hides", on_mask(id, &brush("color=0,0,0"), &at(0)), &masks);
+    }
+    let m = |masks: &mut BTreeMap<u64, Vec<f64>>, f: &dyn Fn(&mut [f64])| f(masks.get_mut(&1).unwrap());
+    m(&mut masks, &|m| paint_over(m, &covers[4], 0.5));
+    step(&mut s, "grey hides half", on_mask(1, &brush("color=0.5,0.5,0.5"), &at(4)), &masks);
+    m(&mut masks, &|m| m.iter_mut().for_each(|v| *v = 1.0 - *v));
+    step(&mut s, "inverted", layer("tyrian.invert_mask", 1), &masks);
+    m(&mut masks, &|m| paint_over(m, &covers[1], 1.0));
+    step(&mut s, "white shows, also when inverted", on_mask(1, &brush("color=1,1,1"), &at(1)), &masks);
+    m(&mut masks, &|m| paint_over(m, &covers[2], 0.59));
+    step(&mut s, "a colour counts as its brightness", on_mask(1, &brush("color=0,1,0"), &at(2)), &masks);
+    m(&mut masks, &|m| paint_over(m, &covers[0], 0.0));
+    step(&mut s, "the eraser hides, also when inverted", on_mask(1, &brush("mode=erase color=1,1,1"), &at(0)), &masks);
+    m(&mut masks, &|m| paint_over(m, &covers[3], 0.25));
+    let lighter = brush("color=0,0,0 brightness=0.25");
+    step(&mut s, "a brightness shift goes the same way", on_mask(1, &lighter, &at(3)), &masks);
+    step(&mut s, "switched off", enabled(false), &masks);
+    step(&mut s, "and on", enabled(true), &masks);
+    m(&mut masks, &|m| m.iter_mut().for_each(|v| *v = 1.0 - *v));
+    step(&mut s, "inverted back", layer("tyrian.invert_mask", 1), &masks);
+    m(&mut masks, &|m| paint_over(m, &covers[1], 0.0));
+    step(&mut s, "the eraser hides", on_mask(1, &brush("mode=erase"), &at(1)), &masks);
+    masks.remove(&1);
+    step(&mut s, "without the mask", layer("tyrian.remove_mask", 1), &masks);
+    masks.insert(1, vec![1.0; (W * H) as usize]);
+    step(&mut s, "a mask again, with nothing on it", layer("tyrian.add_mask", 1), &masks);
+
+    watch.take();
+    for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
+        run(&mut s, "history.undo", &[]);
+        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+    }
+    for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
+        run(&mut s, "history.redo", &[]);
+        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n}");
+    }
+    assert_eq!(watch.count("begin"), 0, "nothing is painted again");
+
+    // The same from a recipe, in a new engine.
+    let recipe = d.path().join("masks.recipe.hcl");
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.export_recipe", &[("path", text(recipe.to_str().unwrap()))]);
+    let (mut other, _) = shell();
+    open(&mut other, &d.path().join("in.png"));
+    run(&mut other, "recipe.apply", &[("path", text(recipe.to_str().unwrap()))]);
+    assert!(layers(&other) == layers(&s) && shown(&other) == shown(&s));
+}
+
+#[test]
+fn the_pointer_paints_on_the_mask_that_is_picked() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    let picked = |s: &Shell| (layers(s).selected().unwrap().layer.id.0, layers(s).is_on_mask());
+    let select =
+        |s: &mut Shell, layer, mask| s.run(&cmd("tyrian.select_layer", &[("layer", Value::Int(layer)), ("mask", Value::Bool(mask))]));
+    assert!(select(&mut s, 1, true).unwrap_err().to_string().contains("layer 1 (`Background`) has no mask"));
+    run(&mut s, "tyrian.add_mask", &[("layer", Value::Int(1))]);
+    assert_eq!(picked(&s), (1, true));
+    run(&mut s, "tyrian.invert_mask", &[("layer", Value::Int(1))]);
+    assert!(shown(&s).iter().all(|px| px[3] == 0));
+    run(&mut s, "brush.use", &[("brush", text("size=30 hardness=1 color=1,1,1"))]);
+    watch.take();
+    let all = points(20, 50.0);
+    let draw = |s: &mut Shell| {
+        let jobs = s.begin_stroke(all[0], 3).unwrap();
+        finish(s, jobs).unwrap();
+        let jobs = s.add_to_stroke(&all[1..]);
+        finish(s, jobs).unwrap();
+        let live = shown(s);
+        let (r, jobs) = s.end_stroke().unwrap();
+        r.unwrap();
+        finish(s, jobs).unwrap();
+        live
+    };
+    let live = draw(&mut s);
+    assert!(live[(50 * W + 250) as usize][3] > 0, "it shows while it is drawn");
+    let done = shown(&s);
+    assert_eq!((watch.count("begin"), watch.count("cancel")), (1, 0), "it is not painted again");
+    let last = s.history().0.last().unwrap().invocation.clone();
+    assert_eq!(last.args.get("mask"), Some(&Value::Int(0)));
+    run(&mut s, "history.undo", &[]);
+    assert!(shown(&s).iter().all(|px| px[3] == 0));
+    s.run(&last).unwrap();
+    assert!(shown(&s) == done, "its command paints the same");
+
+    // The layer's own pixels again.
+    select(&mut s, 1, false).unwrap();
+    draw(&mut s);
+    assert_eq!(layers(&s).entry(1).unwrap().strokes.len(), 1);
+
+    select(&mut s, 1, true).unwrap();
+    run(&mut s, "tyrian.set_mask_enabled", &[("layer", Value::Int(1)), ("enabled", Value::Bool(false))]);
+    assert!(s.begin_stroke(all[0], 0).unwrap_err().contains("the mask of layer 1 (`Background`) is off"));
+    // A layer without pixels takes strokes on its mask.
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0"))]);
+    assert_eq!(picked(&s), (2, false));
+    run(&mut s, "tyrian.add_mask", &[("layer", Value::Int(2))]);
+    draw(&mut s);
+    run(&mut s, "tyrian.remove_mask", &[("layer", Value::Int(2))]);
+    assert_eq!(picked(&s), (2, false));
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(picked(&s), (2, true));
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(2))]);
+    assert_eq!(picked(&s), (1, false));
+}
+
+#[test]
+fn mask_edits_that_make_no_sense_say_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let one = [("layer", Value::Int(1))];
+    for id in ["tyrian.remove_mask", "tyrian.invert_mask"] {
+        assert!(s.run(&cmd(id, &one)).unwrap_err().to_string().contains("has no mask"), "{id}");
+    }
+    run(&mut s, "tyrian.add_mask", &one);
+    let before = layers(&s).clone();
+    for (edit, why) in [
+        (cmd("tyrian.add_mask", &one), "has a mask already"),
+        (cmd("tyrian.add_mask", &[("layer", Value::Int(7))]), "no layer 7"),
+        (on_mask(1, "mode=behind", &points(2, 9.0)), "nothing behind it"),
+        (stroke(1, RED, &points(2, 9.0)).arg("mask", Value::Int(3)), "has no mask 3"),
+    ] {
+        let e = s.run(&edit).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    assert_eq!((layers(&s), s.history().0.len()), (&before, 1));
 }

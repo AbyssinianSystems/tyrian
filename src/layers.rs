@@ -4,8 +4,9 @@
 //! A document's layers: what its commands edit and its engine follows. It holds strokes, but no pixels.
 
 use crate::commands::{PASS_THROUGH, blend_name};
+use crate::painting::Place;
 use crate::painting::Strokes;
-use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId};
+use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId, Mask, MaskStep, Plane};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,11 +22,40 @@ pub struct Entry {
     pub layer: Layer,
     /// What was painted on it, over the picture if it is the opened image. Only a layer of pixels has any.
     pub strokes: Strokes,
+    /// What was painted on its mask, as the mask's tiles take it: inverting the mask turns round how they
+    /// are read, so strokes made while it is inverted are kept turned round. Empty without a mask.
+    pub(crate) mask_strokes: Strokes,
+}
+
+/// The one mask a layer can have: white everywhere, which shows the layer, until it is painted on.
+pub(crate) const MASK: Plane = Plane::Mask(0);
+
+/// The shape of a layer's [`MASK`] is read the other way round.
+pub(crate) fn is_mask_inverted(layer: &Layer) -> bool {
+    layer.mask.iter().flat_map(|m| &m.steps).any(|s| matches!(s, MaskStep::Shape(s) if s.invert))
 }
 
 impl Entry {
+    fn new(name: String, layer: Layer) -> Entry {
+        Entry { name, layer, strokes: Strokes::default(), mask_strokes: Strokes::default() }
+    }
+
     pub fn is_group(&self) -> bool {
         matches!(self.layer.content, Content::Group { .. })
+    }
+
+    pub fn has_mask(&self) -> bool {
+        self.layer.mask.is_some()
+    }
+
+    /// Whether it has a mask that is switched on.
+    pub fn is_masked(&self) -> bool {
+        self.layer.mask.as_ref().is_some_and(|m| m.enabled)
+    }
+
+    /// Whether its mask hides where nothing was painted on it.
+    pub fn is_mask_inverted(&self) -> bool {
+        is_mask_inverted(&self.layer)
     }
 
     /// Its blend mode as `tyrian.set_layer_blend` names it.
@@ -57,14 +87,15 @@ pub struct Layers {
     /// The layer a person works on. No edit reads it, so recipes do not depend on it. `None` only
     /// without layers.
     selected: Option<LayerId>,
+    /// The brush in the window paints on the selected layer's mask. Only while it has one.
+    on_mask: bool,
 }
 
 impl Layers {
     /// The document an image file opens as.
     pub fn of_image() -> Layers {
-        let background =
-            Entry { name: "Background".into(), layer: Layer::new(BACKGROUND, Content::pixels([0, 0])), strokes: Strokes::default() };
-        Layers { entries: Arc::new(vec![background]), next: BACKGROUND.0 + 1, selected: Some(BACKGROUND) }
+        let background = Entry::new("Background".into(), Layer::new(BACKGROUND, Content::pixels([0, 0])));
+        Layers { entries: Arc::new(vec![background]), next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), on_mask: false }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -78,6 +109,20 @@ impl Layers {
     /// The layer a person works on, in the window. An edit names its layer itself.
     pub fn selected(&self) -> Option<&Entry> {
         self.selected.and_then(|id| self.entry(id.0))
+    }
+
+    /// Whether the brush in the window paints on the selected layer's mask, not on its pixels.
+    pub fn is_on_mask(&self) -> bool {
+        self.on_mask
+    }
+
+    /// Everything that can have strokes, with those it has.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (Place, &Strokes)> {
+        self.entries.iter().flat_map(|e| {
+            let pixels = matches!(e.layer.content, Content::Pixels { .. }).then_some((Plane::Pixels, &e.strokes));
+            let mask = e.has_mask().then_some((MASK, &e.mask_strokes));
+            pixels.into_iter().chain(mask).map(|(plane, strokes)| ((e.layer.id, plane), strokes))
+        })
     }
 
     /// Every layer from the top down, each group right before what is in it.
@@ -103,9 +148,41 @@ impl Layers {
         Graph { layers: self.entries.iter().map(|e| e.layer.clone()).collect() }
     }
 
-    pub(crate) fn select(&mut self, id: i64) -> Result<(), String> {
-        self.selected = Some(self.entries[self.position(id)?].layer.id);
+    /// Picks a layer, and whether the brush paints on its mask.
+    pub(crate) fn select(&mut self, id: i64, on_mask: bool) -> Result<(), String> {
+        let at = if on_mask { self.masked(id)? } else { self.position(id)? };
+        (self.selected, self.on_mask) = (Some(self.entries[at].layer.id), on_mask);
         Ok(())
+    }
+
+    /// Gives a layer a mask that hides nothing yet, and picks it to paint on.
+    pub(crate) fn add_mask(&mut self, id: i64) -> Result<(), String> {
+        let at = self.position(id)?;
+        if self.entries[at].has_mask() {
+            return Err(format!("layer {id} (`{}`) has a mask already", self.entries[at].name));
+        }
+        self.change(|entries| entries[at].layer.mask = Some(Mask::plain([0, 0], 1.0)))?;
+        self.select(id, true)
+    }
+
+    pub(crate) fn remove_mask(&mut self, id: i64) -> Result<(), String> {
+        let at = self.masked(id)?;
+        self.change(|entries| (entries[at].layer.mask, entries[at].mask_strokes) = (None, Strokes::default()))?;
+        self.on_mask &= self.selected != Some(self.entries[at].layer.id);
+        Ok(())
+    }
+
+    /// Changes a layer's mask in place.
+    pub(crate) fn set_mask(&mut self, id: i64, f: impl FnOnce(&mut Mask)) -> Result<(), String> {
+        let at = self.masked(id)?;
+        self.change(|entries| f(entries[at].layer.mask.as_mut().expect("it has one")))
+    }
+
+    /// Where a layer that has a mask is.
+    fn masked(&self, id: i64) -> Result<usize, String> {
+        let at = self.position(id)?;
+        let e = &self.entries[at];
+        if e.has_mask() { Ok(at) } else { Err(format!("layer {id} (`{}`) has no mask", e.name)) }
     }
 
     /// Adds a layer where [`Layers::slot`] says, selects it and returns its id. Without a name it is
@@ -117,10 +194,10 @@ impl Layers {
         let name = if name.is_empty() { format!("{kind} {id}") } else { name.into() };
         self.change(|entries| {
             let layer = Layer { parent, ..Layer::new(LayerId(id), content) };
-            entries.insert(at, Entry { name, layer, strokes: Strokes::default() });
+            entries.insert(at, Entry::new(name, layer));
         })?;
         self.next += 1;
-        self.selected = Some(LayerId(id));
+        (self.selected, self.on_mask) = (Some(LayerId(id)), false);
         Ok(id)
     }
 
@@ -135,7 +212,7 @@ impl Layers {
         let gone: HashSet<LayerId> = self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), id)).collect();
         self.change(|entries| entries.retain(|e| !gone.contains(&e.layer.id)))?;
         if self.selected.is_some_and(|s| gone.contains(&s)) {
-            self.selected = next;
+            (self.selected, self.on_mask) = (next, false);
         }
         Ok(())
     }
@@ -349,7 +426,7 @@ mod tests {
         let selected = |l: &Layers| l.selected().map(|e| e.layer.id.0);
         let mut l = grouped();
         assert_eq!(selected(&l), Some(6), "the last one added");
-        assert_eq!(l.select(9).unwrap_err(), "no layer 9");
+        assert_eq!(l.select(9, false).unwrap_err(), "no layer 9");
         l.remove(3).unwrap();
         assert_eq!(selected(&l), Some(6), "another one went");
         l.remove(6).unwrap();

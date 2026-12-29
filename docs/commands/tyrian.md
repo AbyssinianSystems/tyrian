@@ -4,6 +4,7 @@ Versions of Tyrian's commands, newest first. A bump is a planned change: hadal A
 
 | Version | Class | Change |
 | --- | --- | --- |
+| 3 | additive | Layer masks: `tyrian.add_mask`, `tyrian.remove_mask`, `tyrian.invert_mask`, `tyrian.set_mask_enabled`, and a `mask` parameter on `tyrian.select_layer`. `brush.stroke` takes a `mask` of 0. Nothing to upgrade: files pinned at 1 or 2 run as before. |
 | 2 | additive | Layer groups: `tyrian.add_group`, a `group` parameter on `tyrian.add_layer`, `tyrian.add_fill_layer` and `tyrian.move_layer`, and the blend mode `pass-through`. `tyrian.select_layer`. Nothing to upgrade: files pinned at 1 run as before. |
 | 1 | | The first version. |
 
@@ -16,13 +17,16 @@ What holds for all of them:
 - `above` says which layer another goes on top of: an id, 0 for the bottom or -1 for the top.
 - A group is a layer with others in it, and has an id like any other. It hides, fades, blends, moves and is deleted with everything in it. A layer goes into a group by `above` a layer that is in it, or by `group` with `above` 0 (its bottom) or -1 (its top). A new group has the blend mode `pass-through`: its layers mix with what is below the group. With any other mode they mix on their own first.
 - `tyrian.select_layer` picks the layer a person works on. It is not an edit: it is not in the history or in recipes, and no edit reads it. A new layer is selected, and undo brings back the selection from before the edit.
+- A layer or a group can have one mask. A new one is white, which hides nothing. `tyrian.invert_mask` turns what it shows round, also what is painted on it later: black always hides. `tyrian.set_mask_enabled` switches it off without losing it.
+- Adding a mask selects its layer with the mask to paint on. `tyrian.select_layer` picks the mask with `mask` true, and the layer's pixels without it.
 - Colours are sRGB. In a linear-light document they are converted. In one with another colour profile the numbers are used as they are, which is a little off.
 - An edit the engine could not take, such as clipping the lowest layer, is refused and changes nothing.
 
 Tyrian's documents also take the shell's command set `brush` (hadal `docs/commands/brush.md`). What `brush.stroke` does here:
 
-- It paints on the pixels of the layer it names, hidden or not. Groups and fill layers have no pixels and are refused. Painting on masks is not there yet, so `mask` has to be -1.
-- With the mouse a stroke goes on the selected layer, and one that does not show, itself or through its group, is refused.
-- The strokes are part of the layer. Undo and redo put back the pixels that were there, from up to 512 MiB of them for each document. Past that a layer is painted again from its strokes, which looks the same and takes longer.
+- It paints on the pixels of the layer it names, hidden or not. Groups and fill layers have no pixels and are refused. With `mask` 0 it paints on the layer's mask, which groups and fill layers can have too.
+- On a mask only the brightness of a colour counts: black hides, white shows, and grey does so in part, as the plain sRGB number in every document. The eraser hides. The mode `behind` is refused.
+- With the mouse a stroke goes on the selected layer or its mask, whichever is picked. A mask that is switched off is refused, and a layer that does not show, itself or through its group, is refused.
+- The strokes are part of the layer or the mask. Undo and redo put back the pixels that were there, from up to 512 MiB of them for each document. Past that a layer or a mask is painted again from its strokes, which looks the same and takes longer.
 - `color` and `second_color` follow the rule for colours above.
 - The pictures a brush names, for its tip or its grain, are files of up to 1024 x 1024 pixels. Light parts of the picture paint, dark and transparent ones do not. The stroke holds the path as it was written, so a recipe with such a brush needs the same files on another computer.
