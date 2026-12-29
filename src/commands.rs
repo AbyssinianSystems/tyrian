@@ -18,27 +18,53 @@ fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpe
 }
 
 fn layer() -> ParamSpec {
-    ParamSpec::required("layer", ParamKind::Int { min: Some(1), max: None }, "The layer's id: 1 is the opened image")
+    ParamSpec::required("layer", ParamKind::Int { min: Some(1), max: None }, "The layer's id: 1 is the opened image").choices(LAYERS)
 }
 
-/// The list of a document's layers and groups by name ([`choices`]).
+/// Lists for the forms of our commands ([`choices`]). A document's layers and groups by name:
 const LAYERS: &str = "tyrian.layers";
+/// What `above` takes: the top, the bottom, and the layers.
+const PLACES: &str = "tyrian.places";
+/// What `group` takes: outside every group, and the groups.
+const GROUPS: &str = "tyrian.groups";
+const BLEND_MODES: &str = "tyrian.blend_modes";
 
-/// The values of the list named `source`, for the forms of our commands. The selected layer is picked.
+/// The values of the list named `source`.
 pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
-    if source != LAYERS {
-        return Choices::default();
-    }
-    let value = |e: &Entry| Value::Int(i64::try_from(e.layer.id.0).expect("ids count up from 1"));
+    let fixed = |value, label: &str| Choice { value: Value::Int(value), label: label.into() };
+    let mut picked = None;
+    let list = match source {
+        LAYERS => {
+            picked = layers.selected().map(id_value);
+            named(layers, |_| true)
+        }
+        PLACES => [fixed(-1, "At the top"), fixed(0, "At the bottom")].into_iter().chain(named(layers, |_| true)).collect(),
+        GROUPS => [fixed(0, "Outside every group")].into_iter().chain(named(layers, Entry::is_group)).collect(),
+        BLEND_MODES => {
+            // Whichever layer the form names, so with the mode for groups if there is one.
+            let mode = |m: &str| Choice { value: Value::Text(m.into()), label: blend_label(m) };
+            blend_modes(layers.entries().iter().any(Entry::is_group)).map(mode).collect()
+        }
+        _ => vec![],
+    };
+    Choices { list, picked }
+}
+
+fn id_value(e: &Entry) -> Value {
+    Value::Int(i64::try_from(e.layer.id.0).expect("ids count up from 1"))
+}
+
+/// The layers that `keep` takes, by name, in the order of the Layers panel.
+fn named(layers: &Layers, keep: fn(&Entry) -> bool) -> Vec<Choice> {
     let rows = layers.rows();
     let mut names = HashMap::<&str, usize>::new();
     for r in &rows {
         *names.entry(&r.entry.name).or_default() += 1;
     }
-    // A name that is there twice says where it is in the Layers panel, whose rows these are.
+    // A name that is there twice says where it is in the panel, whose rows these are.
     let label = |i: usize, name: &str| if names[name] > 1 { format!("{name} (row {})", i + 1) } else { name.into() };
-    let list = rows.iter().enumerate().map(|(i, r)| Choice { value: value(r.entry), label: label(i, &r.entry.name) }).collect();
-    Choices { list, picked: layers.selected().map(value) }
+    let kept = rows.iter().enumerate().filter(|(_, r)| keep(r.entry));
+    kept.map(|(i, r)| Choice { value: id_value(r.entry), label: label(i, &r.entry.name) }).collect()
 }
 
 /// Without a layer there is none to name.
@@ -55,13 +81,13 @@ fn name() -> ParamSpec {
 
 fn above() -> ParamSpec {
     let kind = ParamKind::Int { min: Some(-1), max: None };
-    ParamSpec::optional("above", kind, Value::Int(-1), "The layer it goes on top of; 0 for the bottom, -1 for the top")
+    ParamSpec::optional("above", kind, Value::Int(-1), "The layer it goes on top of; 0 for the bottom, -1 for the top").choices(PLACES)
 }
 
 fn group() -> ParamSpec {
     let kind = ParamKind::Int { min: Some(0), max: None };
     let help = "The group whose bottom or top `above` means; 0 for outside every group. Above a layer, it goes in that layer's group";
-    ParamSpec::optional("group", kind, Value::Int(0), help)
+    ParamSpec::optional("group", kind, Value::Int(0), help).choices(GROUPS)
 }
 
 /// Edits the active document, which is one of ours. A refused edit leaves it alone.
@@ -125,23 +151,25 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
         },
     );
     r.register_when(
-        edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer().choices(LAYERS)),
+        edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
         has_layers,
         |ctx, a| change(ctx, |l| l.remove(a.int("layer"))),
     );
-    r.register(
+    r.register_when(
         edit("tyrian.move_layer", "Move layer", "Moves a layer up or down, or into or out of a group")
             .param(layer())
             .param(above())
             .param(group()),
+        has_layers,
         |ctx, a| change(ctx, |l| l.reorder(a.int("layer"), a.int("above"), a.int("group"))),
     );
-    r.register(
+    r.register_when(
         CommandSpec::new("tyrian.select_layer", "Select layer", Kind::View)
             .needs_document()
             .param(layer())
             .param(ParamSpec::optional("mask", ParamKind::Bool, Value::Bool(false), "Paint on the layer's mask instead of its pixels"))
             .help("Picks the layer to work on in the window. Edits name their layer, so this is not part of the history"),
+        has_layers,
         |ctx, a| {
             let mut done = Ok(());
             // Not recorded, so there is nothing to take back.
@@ -152,12 +180,13 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             done.map(|()| Effect::Done)
         },
     );
-    r.register(
+    r.register_when(
         edit("tyrian.rename_layer", "Rename layer", "Renames a layer").param(layer()).param(ParamSpec::required(
             "name",
             ParamKind::Text,
             "Its new name",
         )),
+        has_layers,
         |ctx, a| {
             let name = a.text("name").trim();
             if name.is_empty() {
@@ -166,26 +195,30 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             change(ctx, |l| l.set(a.int("layer"), |e| e.name = name.into()))
         },
     );
-    r.register(
+    r.register_when(
         edit("tyrian.set_layer_visible", "Show or hide layer", "Shows or hides a layer").param(layer()).param(ParamSpec::required(
             "visible",
             ParamKind::Bool,
             "Whether it shows",
         )),
+        has_layers,
         |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.visible = a.bool("visible"))),
     );
-    r.register(
+    r.register_when(
         edit("tyrian.set_layer_opacity", "Set layer opacity", "Sets how much of a layer shows").param(layer()).param(ParamSpec::required(
             "opacity",
             ParamKind::Float { min: Some(0.0), max: Some(1.0) },
             "0 to 1",
         )),
+        has_layers,
         |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32)),
     );
-    r.register(
+    r.register_when(
         edit("tyrian.set_layer_blend", "Set blend mode", "Sets how a layer mixes with what is below it").param(layer()).param(
-            ParamSpec::required("mode", ParamKind::Text, "For example normal, multiply or soft-light; for a group also pass-through"),
+            ParamSpec::required("mode", ParamKind::Text, "For example normal, multiply or soft-light; for a group also pass-through")
+                .choices(BLEND_MODES),
         ),
+        has_layers,
         |ctx, a| {
             let mut known = Ok(());
             change(ctx, |l| {
@@ -194,13 +227,14 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             })
         },
     );
-    r.register(
+    r.register_when(
         edit("tyrian.set_layer_clip", "Clip layer", "Shows a layer only where the one it is clipped to has pixels")
             .param(layer())
             .param(ParamSpec::required("clip", ParamKind::Bool, "Whether it is clipped to the layer below")),
+        has_layers,
         |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip"))),
     );
-    let mask = |id, title, help| edit(id, title, help).param(layer().choices(LAYERS));
+    let mask = |id, title, help| edit(id, title, help).param(layer());
     r.register_when(
         mask("tyrian.add_mask", "Add layer mask", "Adds a mask to a layer or a group. Black paint on it hides, white shows again"),
         has_layers,
@@ -261,6 +295,13 @@ pub(crate) const PASS_THROUGH: &str = "pass-through";
 /// The modes `tyrian.set_layer_blend` takes, for a group or for any other layer.
 pub fn blend_modes(group: bool) -> impl Iterator<Item = &'static str> {
     group.then_some(PASS_THROUGH).into_iter().chain(BlendMode::ALL.into_iter().map(blend_name))
+}
+
+/// A blend mode of [`blend_modes`] as the window shows it, for example "Soft light".
+pub fn blend_label(mode: &str) -> String {
+    let words = mode.replace('-', " ");
+    let first = words.chars().next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(words.chars().skip(1)).collect()
 }
 
 /// A blend mode in commands: the last part of its name in the port.

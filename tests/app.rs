@@ -11,7 +11,7 @@ use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat,
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, ColorSpace, Depth, DocSpec, LayerId, Plane, RasterPort, Reply, Request, TILE};
 use abyss_hadal_port_raster_conformance::reference::{Tiles, composite, unpremultiply};
-use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian, blend_modes};
+use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian, blend_label, blend_modes};
 use brush_model::Point;
 use brush_model::commands::Target;
 use port_harness::adapter::{Handler, RequestCtx};
@@ -312,6 +312,85 @@ fn the_layer_to_delete_is_picked_by_name() {
         run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(id))]);
     }
     assert_eq!(s.ready("tyrian.remove_layer").unwrap_err().to_string(), "this document has no layers");
+}
+
+/// The list a command's form offers for a parameter, and the value that is picked in it.
+fn offered(s: &Shell, id: &str, param: &str) -> (Vec<(Value, String)>, Option<Value>) {
+    let spec = s.registry().spec(id).unwrap().params.iter().find(|p| p.name == param).unwrap();
+    let choices = s.choices(spec.choices.unwrap_or_else(|| panic!("{id} has no list for {param}")));
+    (choices.list.into_iter().map(|c| (c.value, c.label)).collect(), spec.default.clone().or(choices.picked))
+}
+
+const NEED_A_LAYER: [&str; 12] = [
+    "tyrian.remove_layer",
+    "tyrian.move_layer",
+    "tyrian.select_layer",
+    "tyrian.rename_layer",
+    "tyrian.set_layer_visible",
+    "tyrian.set_layer_opacity",
+    "tyrian.set_layer_blend",
+    "tyrian.set_layer_clip",
+    "tyrian.add_mask",
+    "tyrian.remove_mask",
+    "tyrian.invert_mask",
+    "tyrian.set_mask_enabled",
+];
+
+#[test]
+fn forms_offer_layers_places_and_groups_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(dir.path()));
+    let ints = |list: &[(i64, &str)]| list.iter().map(|(v, l)| (Value::Int(*v), l.to_string())).collect::<Vec<_>>();
+    let places = ["tyrian.add_layer", "tyrian.add_group", "tyrian.add_fill_layer", "tyrian.move_layer"];
+    assert_eq!(offered(&s, "tyrian.move_layer", "group").0, ints(&[(0, "Outside every group")]), "no groups yet");
+
+    run(&mut s, "tyrian.add_layer", &[("name", text("Sky"))]);
+    run(&mut s, "tyrian.add_group", &[("name", text("Sky"))]);
+    run(&mut s, "tyrian.add_group", &[("name", text("Birds")), ("group", Value::Int(3))]);
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(2))]);
+    let layers = [(3, "Sky (row 1)"), (4, "Birds"), (2, "Sky (row 3)"), (1, "Background")];
+    for id in NEED_A_LAYER {
+        assert_eq!(offered(&s, id, "layer"), (ints(&layers), Some(Value::Int(2))), "{id}");
+    }
+    let above = [&[(-1, "At the top"), (0, "At the bottom")], &layers[..]].concat();
+    let groups = [(0, "Outside every group"), (3, "Sky (row 1)"), (4, "Birds")];
+    for id in places {
+        assert_eq!(offered(&s, id, "above"), (ints(&above), Some(Value::Int(-1))), "{id}");
+        assert_eq!(offered(&s, id, "group"), (ints(&groups), Some(Value::Int(0))), "{id}");
+    }
+}
+
+#[test]
+fn the_form_offers_blend_modes_as_the_panel_names_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(dir.path()));
+    let modes = |group| blend_modes(group).map(|m| (text(m), blend_label(m))).collect::<Vec<_>>();
+    let (list, picked) = offered(&s, "tyrian.set_layer_blend", "mode");
+    assert_eq!((&list, picked), (&modes(false), None));
+    assert!(list.contains(&(text("soft-light"), "Soft light".into())), "{list:?}");
+    for (mode, _) in list {
+        run(&mut s, "tyrian.set_layer_blend", &[("layer", Value::Int(1)), ("mode", mode)]);
+    }
+    run(&mut s, "tyrian.add_group", &[]);
+    let (list, _) = offered(&s, "tyrian.set_layer_blend", "mode");
+    assert_eq!((&list, list[0].1.as_str()), (&modes(true), "Pass through"), "a group has one more");
+}
+
+#[test]
+fn commands_that_need_a_layer_wait_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(dir.path()));
+    for id in NEED_A_LAYER {
+        assert_eq!(s.ready(id), Ok(()), "{id}");
+    }
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(1))]);
+    for id in NEED_A_LAYER {
+        assert_eq!(s.ready(id).unwrap_err().to_string(), "this document has no layers", "{id}");
+    }
+    assert_eq!(s.ready("tyrian.add_fill_layer"), Ok(()));
 }
 
 #[test]
