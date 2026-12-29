@@ -267,6 +267,35 @@ fn selecting_a_layer_is_not_an_edit() {
 }
 
 #[test]
+fn the_layer_to_delete_is_picked_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(dir.path()));
+    run(&mut s, "tyrian.add_layer", &[("name", text("Sky"))]);
+    run(&mut s, "tyrian.add_group", &[]);
+    run(&mut s, "tyrian.add_layer", &[("name", text("Sky")), ("group", Value::Int(3))]);
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(2))]);
+
+    let spec = s.registry().spec("tyrian.remove_layer").unwrap();
+    let choices = s.choices(spec.params[0].choices.expect("a list"));
+    let list: Vec<_> = choices.list.iter().map(|c| (c.value.clone(), c.label.as_str())).collect();
+    let want = [(3, "Group 3"), (4, "Sky (row 2)"), (2, "Sky (row 3)"), (1, "Background")];
+    assert_eq!(list, want.map(|(id, name)| (Value::Int(id), name)), "as in the panel, from the top down");
+    assert_eq!(choices.picked, Some(Value::Int(2)), "the selected one");
+    assert_eq!(s.choices("tyrian.nope"), Default::default());
+
+    run(&mut s, "tyrian.remove_layer", &[("layer", choices.picked.unwrap())]);
+    assert_eq!(ids(&s), [1, 3, 4]);
+    let last = s.history().0.last().unwrap().invocation.clone();
+    assert_eq!(last, cmd("tyrian.remove_layer", &[("layer", Value::Int(2))]), "history holds the id");
+    for id in [1, 3] {
+        assert_eq!(s.ready("tyrian.remove_layer"), Ok(()));
+        run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(id))]);
+    }
+    assert_eq!(s.ready("tyrian.remove_layer").unwrap_err().to_string(), "this document has no layers");
+}
+
+#[test]
 fn a_recipe_gives_the_same_pixels() {
     let d = tempfile::tempdir().unwrap();
     let file = picture(d.path());

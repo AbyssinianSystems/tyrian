@@ -17,7 +17,7 @@ pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
 
-use abyss_hadal_core::{App, AppCommands, DocState, ImageOpener, Painter, PortEngine};
+use abyss_hadal_core::{App, AppCommands, Choices, DocState, ImageOpener, Painter, PortEngine};
 use abyss_hadal_port_image_host::ImageHost;
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +66,10 @@ impl App for Tyrian {
 
     fn new_doc(&self, _source: &Path) -> Box<dyn DocState> {
         Box::new(Layers::of_image())
+    }
+
+    fn choices(&self, doc: &dyn DocState, source: &str) -> Choices {
+        doc.as_any().downcast_ref().map(|layers| commands::choices(layers, source)).unwrap_or_default()
     }
 
     fn painter(&self) -> Option<&dyn Painter> {
