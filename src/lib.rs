@@ -11,6 +11,7 @@ mod commands;
 mod engine;
 mod layers;
 mod painting;
+mod thumbnails;
 
 pub use commands::blend_modes;
 pub use engine::{EngineLaunch, RasterEngine};
