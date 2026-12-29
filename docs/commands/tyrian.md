@@ -12,6 +12,7 @@ What holds for all of them:
 
 - `tyrian.new` starts a transparent sRGB canvas with one empty layer, 8 or 16 bits per channel.
 - `file.export` writes a PNG with the depth and the colour data the document opened with. A 32-bit float document is refused, because PNG cannot hold it. So is a document with a grey-only colour profile whose layers have colours.
+- `file.save_as` writes a Tyrian document, `.tyrian`: the opened image, the edits with their undo history, the pictures its brushes use, and the painted tiles (hadal ADR-063). The tiles are a cache, so that opening it does not paint the strokes again.
 - A layer is named by its id. The opened image or the empty layer of a new canvas is 1, and each new layer gets the next number. Undoing an addition gives its number back, so a recipe names the right layers.
 - In the window, `tyrian.remove_layer` offers the layers by name, with the selected one picked. Recipes hold the id.
 - `above` says which layer another goes on top of: an id, 0 for the bottom or -1 for the top.
@@ -29,4 +30,4 @@ Tyrian's documents also take the shell's command set `brush` (hadal `docs/comman
 - With the mouse a stroke goes on the selected layer or its mask, whichever is picked. A mask that is switched off is refused, and a layer that does not show, itself or through its group, is refused.
 - The strokes are part of the layer or the mask. Undo and redo put back the pixels that were there, from up to 512 MiB of them for each document. Past that a layer or a mask is painted again from its strokes, which looks the same and takes longer.
 - `color` and `second_color` follow the rule for colours above.
-- The pictures a brush names, for its tip or its grain, are files of up to 1024 x 1024 pixels. Light parts of the picture paint, dark and transparent ones do not. The stroke holds the path as it was written, so a recipe with such a brush needs the same files on another computer.
+- The pictures a brush names, for its tip or its grain, are files of up to 1024 x 1024 pixels. Light parts of the picture paint, dark and transparent ones do not. The document keeps a copy from the first stroke that uses one, so the file can change or go. An exported recipe has them in a folder beside it.
