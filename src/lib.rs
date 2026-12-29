@@ -13,7 +13,7 @@ mod layers;
 mod painting;
 mod thumbnails;
 
-pub use commands::blend_modes;
+pub use commands::{blend_label, blend_modes};
 pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
