@@ -85,7 +85,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
     );
     r.register(
         edit("tyrian.add_fill_layer", "Add fill layer", "Adds a layer of one colour")
-            .param(ParamSpec::required("color", ParamKind::Color, "sRGB #RRGGBB or #RRGGBBAA"))
+            .param(ParamSpec::required("color", ParamKind::Color, "sRGB RRGGBB or RRGGBBAA, with or without #"))
             .param(name())
             .param(above())
             .param(group()),
