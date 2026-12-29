@@ -538,6 +538,14 @@ impl PortEngine for RasterEngine {
         Ok(format!("{raster}; {}", self.images.version()?))
     }
 
+    /// The image adapter too: a new canvas starts from a file it writes.
+    fn warm_up(&mut self) -> Result<(), String> {
+        self.drop_if_ended();
+        let r = self.running()?;
+        block(&r.rt, r.client.warm_up()).map_err(failed)?;
+        self.images.version().map(|_| ())
+    }
+
     fn has_devices(&self) -> bool {
         true
     }

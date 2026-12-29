@@ -1059,3 +1059,22 @@ fn mask_edits_that_make_no_sense_say_why() {
     }
     assert_eq!((layers(&s), s.history().0.len()), (&before, 1));
 }
+
+#[test]
+fn a_warmed_up_engine_has_started_and_painted_before_the_first_canvas() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell_with(Config { documents_dir: Some(d.path().join("state")), ..Config::default() });
+    s.warm_up();
+    // Nothing says when it is done: it is no command.
+    let warm = |asked: &[&str]| asked.last() == Some(&"close");
+    for _ in 0..3000 {
+        if warm(&watch.asked.lock().unwrap()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(watch.take(), ["other", "document", "begin", "add", "render", "cancel", "close"]);
+    run(&mut s, "tyrian.new", &[("width", Value::Int(W.into())), ("height", Value::Int(H.into()))]);
+    assert_eq!(watch.count("other"), 0, "the device is not started a second time");
+    assert!(shown(&s).iter().all(|px| px[3] == 0), "nothing of the warm-up is on the canvas");
+}
