@@ -202,6 +202,9 @@ struct Moment {
 /// The latest moments of a document's layers, so that undo and redo put tiles back instead of painting.
 #[derive(Default)]
 pub(crate) struct Moments {
+    /// Those a saved document came with. They stay, whatever their size: the strokes before them were never
+    /// painted here.
+    opened: Vec<(Place, Strokes, LayerTiles)>,
     kept: VecDeque<Moment>,
     bytes: usize,
 }
@@ -210,6 +213,23 @@ pub(crate) struct Moments {
 const MAX_MOMENTS: usize = 512 << 20;
 
 impl Moments {
+    pub(crate) fn open(&mut self, opened: Vec<(Place, Strokes, LayerTiles)>) {
+        self.opened = opened;
+    }
+
+    fn all(&self) -> impl Iterator<Item = (Place, &Strokes, &LayerTiles)> {
+        let opened = self.opened.iter().map(|(place, strokes, tiles)| (*place, strokes, tiles));
+        opened.chain(self.kept.iter().map(|m| (m.place, &m.strokes, &m.tiles)))
+    }
+
+    /// The moments on the way to `strokes` that have fewer of them, latest first: how many, and the tiles.
+    pub(crate) fn before(&self, place: Place, strokes: &Strokes) -> Vec<(usize, &LayerTiles)> {
+        let earlier = self.all().filter(|(p, s, _)| *p == place && !s.is_empty() && s.len() < strokes.len() && strokes.starts_with(s));
+        let mut out: Vec<_> = earlier.map(|(_, s, tiles)| (s.len(), tiles)).collect();
+        out.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        out
+    }
+
     pub(crate) fn add(&mut self, place: Place, strokes: Strokes, before: &LayerTiles, tiles: LayerTiles) {
         let bytes = changes(before, &tiles).iter().filter_map(|(_, t)| t.as_ref()).map(|t| t.len()).sum();
         self.kept.push_back(Moment { place, strokes, tiles, bytes });
@@ -221,8 +241,8 @@ impl Moments {
 
     /// The latest moment on the way to `strokes`: how many of them it has, and its tiles.
     pub(crate) fn nearest(&self, place: Place, strokes: &Strokes) -> Option<(usize, &LayerTiles)> {
-        let on_the_way = self.kept.iter().filter(|m| m.place == place && strokes.starts_with(&m.strokes));
-        on_the_way.max_by_key(|m| m.strokes.len()).map(|m| (m.strokes.len(), &m.tiles))
+        let on_the_way = self.all().filter(|(p, s, _)| *p == place && strokes.starts_with(s));
+        on_the_way.max_by_key(|(_, s, _)| s.len()).map(|(_, s, tiles)| (s.len(), tiles))
     }
 }
 

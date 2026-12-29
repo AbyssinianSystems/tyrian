@@ -9,6 +9,7 @@
 
 mod commands;
 mod engine;
+mod kept;
 mod layers;
 mod painting;
 mod thumbnails;
@@ -25,6 +26,9 @@ use std::sync::Arc;
 
 /// The app's id, and the prefix and set name of its commands.
 pub const ID: &str = "tyrian";
+
+/// The extension of a saved Tyrian document.
+const DOCUMENT_TYPE: &str = "tyrian";
 
 /// The image types the image codec port reads ([`ImageOpener::file_types`] of [`ImageHost`]).
 const FILE_TYPES: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp"];
@@ -59,6 +63,10 @@ impl App for Tyrian {
 
     fn file_types(&self) -> &'static [&'static str] {
         FILE_TYPES
+    }
+
+    fn document_type(&self) -> Option<&'static str> {
+        Some(DOCUMENT_TYPE)
     }
 
     fn export_type(&self) -> Option<&'static str> {

@@ -10,11 +10,12 @@
 //!
 //! Calls block, but the shell runs this on its own worker thread (hadal ADR-012).
 
+use crate::kept;
 use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
 use crate::painting::{Moments, Pictures, Place, Strokes, changes, for_mask};
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_core::{
-    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, LiveStroke, PortEngine, Pyramid, Thumbnail, Thumbnails,
+    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, Kept, LiveStroke, PortEngine, Pyramid, Thumbnail, Thumbnails,
 };
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_image_host::{ImageData, ImageHost};
@@ -508,14 +509,24 @@ impl PortEngine for RasterEngine {
         let wanted: Vec<_> = docs
             .iter()
             .filter_map(|d| {
-                Some((d.id(), PathBuf::from(d.source()), d.name().to_string(), d.state_as::<Layers>()?.clone(), d.stroke().cloned()))
+                let kept = d.kept(RasterPort::NAME).filter(|_| !self.docs.contains_key(&d.id()));
+                Some((d.id(), PathBuf::from(d.source()), d.name().to_string(), d.state_as::<Layers>()?.clone(), d.stroke().cloned(), kept))
             })
             .collect();
         // One document's trouble does not hold up the others.
         let mut first = Ok(());
-        for (id, source, name, layers, live) in wanted {
+        for (id, source, name, layers, live, kept) in wanted {
             let new = !self.docs.contains_key(&id);
-            let done = if new { self.read(&source).map(|held| drop(self.docs.insert(id, held))) } else { Ok(()) };
+            let read = |mut held: Held| {
+                if let Some(path) = &kept {
+                    match kept::read(path, &layers, held.spec.depth, &held.background) {
+                        Ok(moments) => held.moments.open(moments),
+                        Err(e) => tracing::warn!("painting {name} again, because its painted tiles do not read: {e}"),
+                    }
+                }
+                held
+            };
+            let done = if new { self.read(&source).map(read).map(|held| drop(self.docs.insert(id, held))) } else { Ok(()) };
             let done = done.and_then(|()| self.update(docs, id, &layers, live.as_ref()));
             if let Err(e) = done {
                 // Never shown: a file that cannot be opened does not stay open.
@@ -567,6 +578,13 @@ impl PortEngine for RasterEngine {
             Ok(())
         });
         written.map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The painted tiles. Those a lost adapter had are painted again first, so it may keep none.
+    fn keep(&mut self, id: DocId) -> Option<Kept> {
+        let held = self.docs.get(&id)?;
+        let doc = held.doc.as_ref()?;
+        kept::write(&held.painted, |(layer, plane)| doc.tiles(layer, plane), &held.background, &held.moments)
     }
 
     /// The image adapter's too: it decodes and encodes what this engine exports (hadal ADR-028).
