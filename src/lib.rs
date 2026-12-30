@@ -28,7 +28,7 @@ use std::sync::Arc;
 pub const ID: &str = "tyrian";
 
 /// The extension of a saved Tyrian document.
-const DOCUMENT_TYPE: &str = "tyrian";
+const DOCUMENT_TYPE: &str = "tyr";
 
 /// The image types the image codec port reads ([`ImageOpener::file_types`] of [`ImageHost`]).
 const FILE_TYPES: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp"];

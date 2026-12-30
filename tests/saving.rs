@@ -173,6 +173,10 @@ fn a_painted_document_reopens_with_its_pixels_and_its_history() {
     t.run("history.undo", &[]);
     let at = states.len() - 2;
     assert!(t.shown() == states[at]);
+    // The app's own name is not the extension.
+    let other = Invocation::new("file.save_as").arg("path", text(d.path().join("one.tyrian").to_str().unwrap()));
+    let refused = t.s.run(&other).unwrap_err().to_string();
+    assert!(refused.contains("ends in .tyr;"), "{refused}");
     t.path("file.save_as", &d.path().join("out/one"));
     std::fs::remove_file(d.path().join("in.png")).unwrap();
     let names = t.names();
@@ -181,8 +185,8 @@ fn a_painted_document_reopens_with_its_pixels_and_its_history() {
     drop(t);
 
     // The file can move: nothing in it names a place outside it.
-    let two = d.path().join("two.tyrian");
-    std::fs::rename(d.path().join("out/one.tyrian"), &two).unwrap();
+    let two = d.path().join("two.tyr");
+    std::fs::rename(d.path().join("out/one.tyr"), &two).unwrap();
     for again in 0..2 {
         let mut t = Test::new(d.path());
         assert!(t.s.recoveries().is_empty());
@@ -254,7 +258,7 @@ fn many(t: &mut Test, n: usize, edge: i64, to: &Path) {
 #[test]
 fn going_back_after_opening_paints_little() {
     let d = tempfile::tempdir().unwrap();
-    let file = d.path().join("many.tyrian");
+    let file = d.path().join("many.tyr");
     let mut t = Test::new(d.path());
     many(&mut t, 60, 300, &file);
     t.run("file.close", &[]);
@@ -273,7 +277,7 @@ fn going_back_after_opening_paints_little() {
 #[ignore = "a measurement"]
 fn time_to_open_thousands_of_strokes() {
     let d = tempfile::tempdir().unwrap();
-    let file: PathBuf = d.path().join("many.tyrian");
+    let file: PathBuf = d.path().join("many.tyr");
     let mut t = Test::new(d.path());
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let now = Instant::now();
