@@ -695,7 +695,7 @@ fn in_srgb(image: &abyss_hadal_port_image_host::ImageData) -> Vec<[u8; 4]> {
         let i = i as u32;
         let cols = image.info.width.div_ceil(TILE);
         let (right, down) = ((image.info.width - i % cols * TILE).min(TILE), (image.info.height - i / cols * TILE).min(TILE));
-        let rows = px.as_chunks::<4>().0.chunks_exact(TILE as usize).take(down as usize);
+        let rows = px.as_chunks::<4>().0.as_chunks::<{ TILE as usize }>().0.iter().take(down as usize);
         out.extend(rows.flat_map(|row| row[..right as usize].to_vec()));
     }
     out
