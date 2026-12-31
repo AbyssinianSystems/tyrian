@@ -12,6 +12,7 @@ mod engine;
 mod export;
 mod kept;
 mod layers;
+mod merging;
 mod moving;
 mod painting;
 mod panel;
@@ -62,7 +63,7 @@ impl App for Tyrian {
 
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
-        5
+        6
     }
 
     fn commands(&self, r: &mut Commands<Layers>) {

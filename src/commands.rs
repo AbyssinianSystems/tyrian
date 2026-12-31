@@ -4,7 +4,7 @@
 //! The command set `tyrian` (`docs/commands/tyrian.md`). Every edit names its layer by id, so a recipe
 //! needs no selection. `tyrian.select_layer` picks the one a person works on, for the window.
 
-use crate::layers::{Entry, Layers};
+use crate::layers::{Entry, How, Layers};
 use crate::moving::Change;
 use abyss_hadal_app::{Args, Choice, Choices, CommandSpec, Commands, Images, Kind, NewFile, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
@@ -22,12 +22,32 @@ fn layer() -> ParamSpec {
     ParamSpec::required("layer", ParamKind::Int { min: Some(1), max: None }, "The layer's id: 1 is the opened image").choices(LAYERS)
 }
 
+/// The layers a command works on together, as one step of the history.
+fn these() -> ParamSpec {
+    ParamSpec::required("layers", ParamKind::Text, "Ids of layers and groups with commas between them, for example 2,5").choices(SELECTION)
+}
+
+fn ids(a: &Args) -> Result<Vec<i64>, String> {
+    let ids = a.text("layers").split(',').map(|id| id.trim().parse().map_err(|_| format!("`{}` is not a layer's id", id.trim())));
+    ids.collect()
+}
+
+/// Layers as [`these`] takes them.
+pub(crate) fn ids_value(layers: &[&Entry]) -> Value {
+    Value::Text(layers.iter().map(|e| e.layer.id.0.to_string()).collect::<Vec<_>>().join(","))
+}
+
 /// Lists for the forms of our commands ([`choices`]). A document's layers and groups by name:
 const LAYERS: &str = "tyrian.layers";
 /// What `above` takes: the top, the bottom, and the layers.
 const PLACES: &str = "tyrian.places";
 /// What `group` takes: outside every group, and the groups.
 const GROUPS: &str = "tyrian.groups";
+/// Only the groups.
+const ONLY_GROUPS: &str = "tyrian.only_groups";
+/// What is selected, as one value.
+const SELECTION: &str = "tyrian.selection";
+const HOW: &str = "tyrian.how";
 const BLEND_MODES: &str = "tyrian.blend_modes";
 const SAMPLINGS: &str = "tyrian.samplings";
 const DIRECTIONS: &str = "tyrian.directions";
@@ -62,6 +82,22 @@ pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
         }
         PLACES => [fixed(-1, "At the top"), fixed(0, "At the bottom")].into_iter().chain(named(layers, |_| true)).collect(),
         GROUPS => [fixed(0, "Outside every group")].into_iter().chain(named(layers, Entry::is_group)).collect(),
+        ONLY_GROUPS => {
+            picked = layers.selected().filter(|e| e.is_group()).map(id_value);
+            named(layers, Entry::is_group)
+        }
+        SELECTION => {
+            let all = layers.selection();
+            let label = match &all[..] {
+                [] => return Choices::default(),
+                [a] => a.name.clone(),
+                [a, b] => format!("{}, {}", a.name, b.name),
+                [a, more @ ..] => format!("{} and {} more", a.name, more.len()),
+            };
+            picked = Some(ids_value(&all));
+            vec![Choice { value: ids_value(&all), label }]
+        }
+        HOW => vec![word("only", "Only this one"), word("also", "This one too, or no longer"), word("through", "All up to this one")],
         BLEND_MODES => {
             // Whichever layer the form names, so with the mode for groups if there is one.
             let mode = |m: &str| Choice { value: Value::Text(m.into()), label: blend_label(m) };
@@ -166,7 +202,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
     r.register_when(
         edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
         has_layers,
-        |l, a| l.remove(a.int("layer")),
+        |l, a| l.remove(&[a.int("layer")]),
     );
     r.register_when(
         edit("tyrian.move_layer", "Move layer", "Moves a layer up or down, or into or out of a group")
@@ -174,16 +210,28 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
             .param(above())
             .param(group()),
         has_layers,
-        |l, a| l.reorder(a.int("layer"), a.int("above"), a.int("group")),
+        |l, a| l.reorder(&[a.int("layer")], a.int("above"), a.int("group")),
     );
     r.register_when(
         CommandSpec::new("tyrian.select_layer", "Select layer", Kind::View)
             .needs_document()
             .param(layer())
             .param(ParamSpec::optional("mask", ParamKind::Bool, Value::Bool(false), "Paint on the layer's mask instead of its pixels"))
+            .param(
+                ParamSpec::optional("how", ParamKind::Text, Value::Text("only".into()), "only, also (adds it, or takes it out) or through")
+                    .choices(HOW),
+            )
             .help("Picks the layer to work on in the window. Edits name their layer, so this is not part of the history"),
         has_layers,
-        |l, a| l.select(a.int("layer"), a.bool("mask")),
+        |l, a| {
+            let how = match a.text("how") {
+                "only" => How::Only,
+                "also" => How::Also,
+                "through" => How::Through,
+                other => return Err(format!("no way to select called `{other}`; there are only, also and through")),
+            };
+            l.select(a.int("layer"), a.bool("mask"), how)
+        },
     );
     r.register_when(
         edit("tyrian.rename_layer", "Rename layer", "Renames a layer").param(layer()).param(ParamSpec::required(
@@ -216,7 +264,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
             "0 to 1",
         )),
         has_layers,
-        |l, a| l.set(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32),
+        |l, a| l.look(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32),
     );
     r.register_when(
         edit("tyrian.set_layer_blend", "Set blend mode", "Sets how a layer mixes with what is below it").param(layer()).param(
@@ -226,7 +274,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         has_layers,
         |l, a| {
             let mut known = Ok(());
-            l.set(a.int("layer"), |e| known = set_blend(e, a.text("mode")))?;
+            l.look(a.int("layer"), |e| known = set_blend(e, a.text("mode")))?;
             known
         },
     );
@@ -235,8 +283,9 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
             .param(layer())
             .param(ParamSpec::required("clip", ParamKind::Bool, "Whether it is clipped to the layer below")),
         has_layers,
-        |l, a| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
+        |l, a| l.look(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
     );
+    register_together(r);
     register_places(r);
     register_image(r, images_too);
     let mask = |id, title, help| edit(id, title, help).param(layer());
@@ -275,6 +324,96 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
     );
 }
 
+/// Copying, merging and locking, and what works on several layers.
+fn register_together(r: &mut Commands<Layers>) {
+    r.register_when(
+        edit("tyrian.duplicate_layer", "Duplicate layer", "Copies a layer, or a group with everything in it, with masks and strokes")
+            .param(layer())
+            .param(ParamSpec::optional(
+                "name",
+                ParamKind::Text,
+                Value::Text(String::new()),
+                "The copy's name; empty for one after the layer's",
+            )),
+        has_layers,
+        |l, a| l.duplicate(a.int("layer"), a.text("name").trim()),
+    );
+    r.register_when(
+        edit("tyrian.merge_down", "Merge down", "Makes one layer of a layer and the one right below it").param(layer()),
+        has_layers,
+        |l, a| l.merge_down(a.int("layer")),
+    );
+    r.register_when(
+        edit("tyrian.merge_layers", "Merge layers", "Makes one layer of several that lie on each other").param(these()),
+        has_layers,
+        |l, a| l.merge(&ids(a)?),
+    );
+    let which = ParamSpec::required("group", ParamKind::Int { min: Some(1), max: None }, "The group's id").choices(ONLY_GROUPS);
+    r.register_when(
+        edit("tyrian.merge_group", "Merge group", "Makes one layer of a group. What is hidden in it is deleted").param(which),
+        |l| if l.entries().iter().any(Entry::is_group) { Ok(()) } else { Err("this document has no groups".into()) },
+        |l, a| l.merge_group(a.int("group")),
+    );
+    r.register_when(
+        edit("tyrian.flatten", "Flatten image", "Makes one layer of all that shows. Hidden layers are deleted"),
+        has_layers,
+        |l, _| l.flatten(),
+    );
+    let locked = |help| ParamSpec::required("locked", ParamKind::Bool, help);
+    r.register_when(
+        edit("tyrian.set_layer_locked", "Lock or unlock layer", "Protects a layer, or a group with everything in it, from changes")
+            .param(layer())
+            .param(locked("Whether it is protected")),
+        has_layers,
+        |l, a| l.set(a.int("layer"), |e| e.locked = a.bool("locked")),
+    );
+    r.register_when(
+        edit(
+            "tyrian.set_transparency_locked",
+            "Lock or unlock transparency",
+            "Keeps paint on what is there: no pixel gets more or less see-through",
+        )
+        .param(layer())
+        .param(locked("Whether its transparency stays")),
+        has_layers,
+        |l, a| l.lock_alpha(a.int("layer"), a.bool("locked")),
+    );
+    r.register_when(
+        edit("tyrian.group_layers", "Group layers", "Puts layers in a new group").param(these()).param(name()),
+        has_layers,
+        |l, a| l.group(&ids(a)?, a.text("name").trim()),
+    );
+    r.register_when(
+        edit("tyrian.remove_layers", "Delete layers", "Deletes several layers and groups with everything in them").param(these()),
+        has_layers,
+        |l, a| l.remove(&ids(a)?),
+    );
+    r.register_when(
+        edit("tyrian.move_layers", "Move layers", "Moves several layers up or down, or into or out of a group. They stay in order")
+            .param(these())
+            .param(above())
+            .param(group()),
+        has_layers,
+        |l, a| l.reorder(&ids(a)?, a.int("above"), a.int("group")),
+    );
+    let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
+    r.register_when(
+        edit("tyrian.move_layers_by", "Move layers on the canvas", "Moves several layers and their masks")
+            .param(these())
+            .param(whole("x", "Pixels to the right; negative for the left"))
+            .param(whole("y", "Pixels down; negative for up")),
+        has_layers,
+        |l, a| l.transform(&ids(a)?, Change::Move([a.int("x"), a.int("y")])),
+    );
+    r.register_when(
+        edit("tyrian.set_layers_visible", "Show or hide layers", "Shows or hides several layers")
+            .param(these())
+            .param(ParamSpec::required("visible", ParamKind::Bool, "Whether they show")),
+        has_layers,
+        |l, a| l.show(&ids(a)?, a.bool("visible")),
+    );
+}
+
 /// The commands that change where a layer is on the canvas.
 fn register_places(r: &mut Commands<Layers>) {
     let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
@@ -290,7 +429,7 @@ fn register_places(r: &mut Commands<Layers>) {
             .param(whole("x", "Pixels to the right; negative for the left"))
             .param(whole("y", "Pixels down; negative for up")),
         has_layers,
-        |l, a| l.transform(a.int("layer"), Change::Move([a.int("x"), a.int("y")])),
+        |l, a| l.transform(&[a.int("layer")], Change::Move([a.int("x"), a.int("y")])),
     );
     let factor = |min| ParamKind::Float { min: Some(min), max: Some(1000.0) };
     r.register_when(
@@ -308,7 +447,7 @@ fn register_places(r: &mut Commands<Layers>) {
                 h if h < 0.001 => return Err("the height is 0, or at least 0.001".into()),
                 h => h,
             };
-            l.transform(a.int("layer"), Change::scale([width, height], [a.float("x"), a.float("y")], sampling_of(a)?))
+            l.transform(&[a.int("layer")], Change::scale([width, height], [a.float("x"), a.float("y")], sampling_of(a)?))
         },
     );
     r.register_when(
@@ -318,7 +457,7 @@ fn register_places(r: &mut Commands<Layers>) {
                 .param(point("degrees", "Clockwise; negative for the other way")),
         ),
         has_layers,
-        |l, a| l.transform(a.int("layer"), Change::rotate(a.float("degrees"), [a.float("x"), a.float("y")], sampling_of(a)?)),
+        |l, a| l.transform(&[a.int("layer")], Change::rotate(a.float("degrees"), [a.float("x"), a.float("y")], sampling_of(a)?)),
     );
     r.register_when(
         edit("tyrian.flip_layer", "Flip layer", "Mirrors a layer and its mask, or everything in a group")
@@ -326,7 +465,7 @@ fn register_places(r: &mut Commands<Layers>) {
             .param(direction())
             .param(point("at", "Where the mirror is: canvas pixels from the left, or from the top for vertical")),
         has_layers,
-        |l, a| l.transform(a.int("layer"), Change::flip(is_horizontal(a)?, a.float("at"))),
+        |l, a| l.transform(&[a.int("layer")], Change::flip(is_horizontal(a)?, a.float("at"))),
     );
     r.register_when(
         edit(
@@ -336,7 +475,7 @@ fn register_places(r: &mut Commands<Layers>) {
         )
         .param(layer()),
         has_layers,
-        |l, a| l.transform(a.int("layer"), Change::Reset),
+        |l, a| l.transform(&[a.int("layer")], Change::Reset),
     );
 }
 

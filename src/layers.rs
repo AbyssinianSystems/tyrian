@@ -29,6 +29,10 @@ pub struct Entry {
     pub(crate) mask_strokes: Strokes,
     /// Where changes of the whole image put it.
     pub(crate) base: Base,
+    /// It cannot be painted on, changed, merged or deleted, and neither can what is in it if it is a group.
+    pub locked: bool,
+    /// Paint stays on what is there.
+    pub alpha_locked: bool,
 }
 
 /// The one mask a layer can have: white everywhere, which shows the layer, until it is painted on.
@@ -40,8 +44,14 @@ pub(crate) fn is_mask_inverted(layer: &Layer) -> bool {
 }
 
 impl Entry {
-    fn new(name: String, layer: Layer) -> Entry {
-        Entry { name, layer, strokes: Strokes::default(), mask_strokes: Strokes::default(), base: Base::default() }
+    pub(crate) fn new(name: String, layer: Layer) -> Entry {
+        let (strokes, mask_strokes) = (Strokes::default(), Strokes::default());
+        Entry { name, layer, strokes, mask_strokes, base: Base::default(), locked: false, alpha_locked: false }
+    }
+
+    /// What messages call it.
+    pub(crate) fn called(&self) -> String {
+        format!("{} {} (`{}`)", if self.is_group() { "group" } else { "layer" }, self.layer.id.0, self.name)
     }
 
     pub fn is_group(&self) -> bool {
@@ -102,21 +112,43 @@ impl PartialEq for Source {
     }
 }
 
+/// Everything in `entries` that can have strokes, with those it has.
+pub(crate) fn places(entries: &[Entry]) -> impl Iterator<Item = (Place, &Strokes)> {
+    entries.iter().flat_map(|e| {
+        let pixels = matches!(e.layer.content, Content::Pixels { .. }).then_some((Plane::Pixels, &e.strokes));
+        let mask = e.has_mask().then_some((MASK, &e.mask_strokes));
+        pixels.into_iter().chain(mask).map(|(plane, strokes)| ((e.layer.id, plane), strokes))
+    })
+}
+
+/// Which layers are selected after one is picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    /// Only this one.
+    Only,
+    /// This one too, or no longer if it was.
+    Also,
+    /// All from the one picked before to this one, as the panel lists them.
+    Through,
+}
+
 /// The layers and groups of a document. Cheap to clone: the shell does it for every engine request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layers {
     /// Bottom to top among those with the same parent, as in the port's [`Graph`]. Where a group stands
     /// relative to what is in it means nothing.
-    entries: Arc<Vec<Entry>>,
+    pub(crate) entries: Arc<Vec<Entry>>,
     source: Arc<Source>,
     /// How large the canvas is. `None`: as large as the opened image.
-    canvas: Option<[u32; 2]>,
+    pub(crate) canvas: Option<[u32; 2]>,
     /// The next new layer's id. Undoing an addition gives its id back, so commands that replay the
     /// edits still name the right layers.
     next: u64,
     /// The layer a person works on. No edit reads it, so recipes do not depend on it. `None` only
     /// without layers.
     selected: Option<LayerId>,
+    /// Those that are selected besides it.
+    also: Vec<LayerId>,
     /// The brush in the window paints on the selected layer's mask. Only while it has one.
     on_mask: bool,
 }
@@ -124,10 +156,11 @@ pub struct Layers {
 impl Layers {
     /// The document the image file `source` opens as.
     pub fn of_image(source: impl Into<PathBuf>) -> Layers {
-        let background = Entry::new("Background".into(), Layer::new(BACKGROUND, Content::pixels([0, 0])));
+        let layer = Layer::new(BACKGROUND, Content::pixels([0, 0]));
+        let background = Entry { strokes: Strokes::on_image(), ..Entry::new("Background".into(), layer) };
         let source = Arc::new(Source { path: source.into(), size: OnceLock::new() });
         let entries = Arc::new(vec![background]);
-        Layers { entries, source, canvas: None, next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), on_mask: false }
+        Layers { entries, source, canvas: None, next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), also: vec![], on_mask: false }
     }
 
     /// How large the canvas is, if that was ever changed. If not, it is as large as the opened image.
@@ -176,6 +209,18 @@ impl Layers {
         self.selected.and_then(|id| self.entry(id.0))
     }
 
+    /// All that is selected, from the top down.
+    pub fn selection(&self) -> Vec<&Entry> {
+        if self.also.is_empty() {
+            return self.selected().into_iter().collect();
+        }
+        self.rows().into_iter().map(|r| r.entry).filter(|e| self.is_selected(e)).collect()
+    }
+
+    pub fn is_selected(&self, e: &Entry) -> bool {
+        self.selected == Some(e.layer.id) || self.also.contains(&e.layer.id)
+    }
+
     /// Whether the brush in the window paints on the selected layer's mask, not on its pixels.
     pub fn is_on_mask(&self) -> bool {
         self.on_mask
@@ -183,11 +228,7 @@ impl Layers {
 
     /// Everything that can have strokes, with those it has.
     pub(crate) fn places(&self) -> impl Iterator<Item = (Place, &Strokes)> {
-        self.entries.iter().flat_map(|e| {
-            let pixels = matches!(e.layer.content, Content::Pixels { .. }).then_some((Plane::Pixels, &e.strokes));
-            let mask = e.has_mask().then_some((MASK, &e.mask_strokes));
-            pixels.into_iter().chain(mask).map(|(plane, strokes)| ((e.layer.id, plane), strokes))
-        })
+        places(&self.entries)
     }
 
     /// Every layer from the top down, each group right before what is in it.
@@ -214,23 +255,54 @@ impl Layers {
     }
 
     /// Picks a layer, and whether the brush paints on its mask.
-    pub(crate) fn select(&mut self, id: i64, on_mask: bool) -> Result<(), String> {
+    pub(crate) fn select(&mut self, id: i64, on_mask: bool, how: How) -> Result<(), String> {
         let at = if on_mask { self.masked(id)? } else { self.position(id)? };
-        (self.selected, self.on_mask) = (Some(self.entries[at].layer.id), on_mask);
+        let id = self.entries[at].layer.id;
+        let Some(now) = self.selected.filter(|_| how != How::Only) else {
+            self.pick(id);
+            self.on_mask = on_mask;
+            return Ok(());
+        };
+        if on_mask {
+            return Err("a mask is picked by itself, without other layers".into());
+        }
+        if how == How::Through {
+            let rows: Vec<LayerId> = self.rows().iter().map(|r| r.entry.layer.id).collect();
+            let row = |id| rows.iter().position(|r| *r == id).ok_or("it is not in the list");
+            let (a, b) = (row(now)?, row(id)?);
+            self.also = rows[a.min(b)..=a.max(b)].iter().copied().filter(|r| *r != now).collect();
+        } else if id == now {
+            // Something stays selected.
+            if let Some(next) = self.also.pop() {
+                (self.selected, self.on_mask) = (Some(next), false);
+            }
+        } else if let Some(i) = self.also.iter().position(|a| *a == id) {
+            self.also.remove(i);
+        } else {
+            self.also.push(now);
+            (self.selected, self.on_mask) = (Some(id), false);
+        }
         Ok(())
+    }
+
+    /// Selects one layer alone.
+    pub(crate) fn pick(&mut self, id: LayerId) {
+        (self.selected, self.on_mask) = (Some(id), false);
+        self.also.clear();
     }
 
     /// Gives a layer a mask that hides nothing yet, and picks it to paint on.
     pub(crate) fn add_mask(&mut self, id: i64) -> Result<(), String> {
-        let at = self.position(id)?;
+        let at = self.free(id)?;
         if self.entries[at].has_mask() {
             return Err(format!("layer {id} (`{}`) has a mask already", self.entries[at].name));
         }
         self.change(|entries| entries[at].layer.mask = Some(Mask::plain([0, 0], 1.0)))?;
-        self.select(id, true)
+        self.select(id, true, How::Only)
     }
 
     pub(crate) fn remove_mask(&mut self, id: i64) -> Result<(), String> {
+        self.free(id)?;
         let at = self.masked(id)?;
         self.change(|entries| {
             let e = &mut entries[at];
@@ -242,6 +314,7 @@ impl Layers {
 
     /// Changes a layer's mask in place.
     pub(crate) fn set_mask(&mut self, id: i64, f: impl FnOnce(&mut Mask)) -> Result<(), String> {
+        self.free(id)?;
         let at = self.masked(id)?;
         self.change(|entries| f(entries[at].layer.mask.as_mut().expect("it has one")))
     }
@@ -265,41 +338,169 @@ impl Layers {
             entries.insert(at, Entry::new(name, layer));
         })?;
         self.next += 1;
-        (self.selected, self.on_mask) = (Some(LayerId(id)), false);
+        self.pick(LayerId(id));
         Ok(id)
     }
 
-    /// Takes out a layer, and with a group everything in it. If the selected one goes, the layer below
-    /// is selected, or else the one above, or else the group they were in.
-    pub(crate) fn remove(&mut self, id: i64) -> Result<(), String> {
+    /// Puts a copy of a layer, or of a group with everything in it, above it, and selects the copy.
+    pub(crate) fn duplicate(&mut self, id: i64, name: &str) -> Result<(), String> {
         let at = self.position(id)?;
-        let Layer { id, parent, .. } = self.entries[at].layer;
-        let sibling = |e: &&Entry| e.layer.parent == parent;
+        let top = &self.entries[at];
+        let (old, parent) = (top.layer.id, top.layer.parent);
+        self.check_open(parent)?;
+        let name = if name.is_empty() { format!("{} copy", top.name) } else { name.into() };
+        let within = self.within(old);
+        let mut copies: Vec<Entry> = self.entries.iter().filter(|e| within.contains(&e.layer.id)).cloned().collect();
+        // The copy itself gets the first number.
+        let order = std::iter::once(old).chain(copies.iter().map(|e| e.layer.id).filter(|e| *e != old));
+        let new: HashMap<LayerId, LayerId> = order.zip(self.next..).map(|(old, new)| (old, LayerId(new))).collect();
+        for e in &mut copies {
+            if e.layer.id == old {
+                (e.name, e.locked) = (name.clone(), false);
+            } else {
+                e.layer.parent = e.layer.parent.map(|p| new[&p]);
+            }
+            e.layer.id = new[&e.layer.id];
+        }
+        // Above what is clipped to it, or that would be clipped to the copy.
+        let above = (at + 1..self.entries.len()).filter(|i| self.entries[*i].layer.parent == parent);
+        let clipped = above.take_while(|i| !top.layer.clip && self.entries[*i].layer.clip).last();
+        let to = clipped.unwrap_or(at) + 1;
+        let count = copies.len() as u64;
+        self.change(|entries| drop(entries.splice(to..to, copies)))?;
+        self.next += count;
+        self.pick(new[&old]);
+        Ok(())
+    }
+
+    /// Takes out layers, and with a group everything in it. If the selected one goes, the layer below is
+    /// selected, or else the one above, or else the group they were in.
+    pub(crate) fn remove(&mut self, ids: &[i64]) -> Result<(), String> {
+        let units = self.tops(ids)?;
+        units.iter().try_for_each(|at| self.check_free_within(*at))?;
+        let gone: HashSet<LayerId> = units.iter().flat_map(|at| self.within(self.entries[*at].layer.id)).collect();
+        let at = units[0];
+        let parent = self.entries[at].layer.parent;
+        let sibling = |e: &&Entry| e.layer.parent == parent && !gone.contains(&e.layer.id);
         let below = self.entries[..at].iter().rfind(sibling);
         let next = below.or_else(|| self.entries[at + 1..].iter().find(sibling)).map(|e| e.layer.id).or(parent);
-        let gone: HashSet<LayerId> = self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), id)).collect();
         self.change(|entries| entries.retain(|e| !gone.contains(&e.layer.id)))?;
+        self.also.retain(|id| !gone.contains(id));
         if self.selected.is_some_and(|s| gone.contains(&s)) {
-            (self.selected, self.on_mask) = (next, false);
+            (self.selected, self.on_mask) = (self.also.pop().or(next), false);
         }
         Ok(())
     }
 
-    /// Moves a layer, or a group with everything in it, to where [`Layers::slot`] says.
-    pub(crate) fn reorder(&mut self, id: i64, above: i64, group: i64) -> Result<(), String> {
-        let from = self.position(id)?;
-        if id == above {
+    /// Moves layers, or groups with everything in them, to where [`Layers::slot`] says. They stay in the order
+    /// they have.
+    pub(crate) fn reorder(&mut self, ids: &[i64], above: i64, group: i64) -> Result<(), String> {
+        let units = self.tops(ids)?;
+        if let ([id], true) = (ids, ids.contains(&above)) {
             return Err(format!("layer {id} cannot go above itself"));
         }
-        let (to, parent) = self.slot(above, group)?;
-        if self.is_within(parent, self.entries[from].layer.id) {
-            return Err(format!("group {id} cannot go inside itself"));
+        let (_, parent) = self.slot(above, group)?;
+        let moved: Vec<LayerId> = units.iter().map(|at| self.entries[*at].layer.id).collect();
+        for at in &units {
+            self.check_open(self.entries[*at].layer.parent)?;
         }
+        if let Some(id) = moved.iter().find(|id| self.is_within(parent, **id)) {
+            return Err(format!("group {} cannot go inside itself", id.0));
+        }
+        // Above the nearest one that stays.
+        let from = if above > 0 { self.position(above)? + 1 } else { 0 };
+        let stays = self.entries[..from].iter().rfind(|e| e.layer.parent == parent && !moved.contains(&e.layer.id)).map(|e| e.layer.id);
         self.change(|entries| {
-            let mut entry = entries.remove(from);
-            entry.layer.parent = parent;
-            entries.insert(if to > from { to - 1 } else { to }, entry);
+            let mut going = Vec::with_capacity(moved.len());
+            for id in &moved {
+                let at = entries.iter().position(|e| e.layer.id == *id).expect("it was there");
+                let mut entry = entries.remove(at);
+                entry.layer.parent = parent;
+                going.push(entry);
+            }
+            let to = match above {
+                -1 => entries.len(),
+                _ => stays.and_then(|id| entries.iter().position(|e| e.layer.id == id)).map_or(0, |at| at + 1),
+            };
+            entries.splice(to..to, going);
         })
+    }
+
+    /// Puts layers in a new group, where the topmost of them is, and selects it.
+    pub(crate) fn group(&mut self, ids: &[i64], name: &str) -> Result<(), String> {
+        let units = self.tops(ids)?;
+        for at in &units {
+            self.check_open(self.entries[*at].layer.parent)?;
+        }
+        let moved: Vec<LayerId> = units.iter().map(|at| self.entries[*at].layer.id).collect();
+        let top = &self.entries[units[units.len() - 1]].layer;
+        let (top, parent) = (top.id, top.parent);
+        let id = LayerId(self.next);
+        let name = if name.is_empty() { format!("Group {}", id.0) } else { name.into() };
+        self.change(|entries| {
+            let group = Layer { parent, ..Layer::new(id, Content::Group { isolated: false }) };
+            let at = entries.iter().position(|e| e.layer.id == top).expect("it is there");
+            entries.insert(at + 1, Entry::new(name, group));
+            for m in &moved {
+                // One after the other to the end, so that they keep their order.
+                let at = entries.iter().position(|e| e.layer.id == *m).expect("it is there");
+                let mut entry = entries.remove(at);
+                entry.layer.parent = Some(id);
+                entries.push(entry);
+            }
+        })?;
+        self.next += 1;
+        self.pick(id);
+        Ok(())
+    }
+
+    /// Where the layers `ids` are, from the bottom up as the panel lists them, without those that are in
+    /// another one of them.
+    pub(crate) fn tops(&self, ids: &[i64]) -> Result<Vec<usize>, String> {
+        let named: Vec<LayerId> = ids.iter().map(|id| Ok(self.entries[self.position(*id)?].layer.id)).collect::<Result<_, String>>()?;
+        if let [id] = ids {
+            return Ok(vec![self.position(*id)?]);
+        }
+        let above = |e: &Entry| named.iter().any(|n| self.is_within(e.layer.parent, *n));
+        let rows = self.rows();
+        let tops = rows.iter().rev().filter(|r| named.contains(&r.entry.layer.id) && !above(r.entry));
+        let tops: Vec<usize> = tops.map(|r| self.position(r.entry.layer.id.0 as i64)).collect::<Result<_, _>>()?;
+        if tops.is_empty() { Err("name at least one layer".into()) } else { Ok(tops) }
+    }
+
+    /// A layer, and all that is in it.
+    pub(crate) fn within(&self, id: LayerId) -> HashSet<LayerId> {
+        self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), id)).collect()
+    }
+
+    /// Whether a layer can be changed: it is not locked, nor any group it is in.
+    pub(crate) fn check_free(&self, e: &Entry) -> Result<(), String> {
+        if e.locked { Err(format!("{} is locked: unlock it first", e.called())) } else { self.check_open(e.layer.parent) }
+    }
+
+    /// Whether layers can go into and out of a group, or the document.
+    fn check_open(&self, group: Option<LayerId>) -> Result<(), String> {
+        match group.and_then(|id| self.entry(id.0)) {
+            Some(e) => self.check_free(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the layer at `at` can be changed with all that is in it.
+    pub(crate) fn check_free_within(&self, at: usize) -> Result<(), String> {
+        let e = &self.entries[at];
+        self.check_free(e)?;
+        if !e.is_group() {
+            return Ok(());
+        }
+        let within = self.within(e.layer.id);
+        self.entries.iter().filter(|e| within.contains(&e.layer.id)).try_for_each(|e| self.check_free(e))
+    }
+
+    /// Where a layer is that can be changed.
+    fn free(&self, id: i64) -> Result<usize, String> {
+        let at = self.position(id)?;
+        self.check_free(&self.entries[at]).map(|()| at)
     }
 
     /// Whether `layer` is `group` or somewhere in it.
@@ -313,25 +514,46 @@ impl Layers {
         false
     }
 
-    /// Changes where a layer is on the canvas, and its mask with it. A group takes everything in it along.
-    pub(crate) fn transform(&mut self, id: i64, change: Change) -> Result<(), String> {
-        let entry = &self.entries[self.position(id)?];
-        let within: HashSet<LayerId> =
-            self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), entry.layer.id)).collect();
+    /// Changes where layers are on the canvas, and their masks with them. A group takes everything in it along.
+    pub(crate) fn transform(&mut self, ids: &[i64], change: Change) -> Result<(), String> {
+        let units = self.tops(ids)?;
+        units.iter().try_for_each(|at| self.check_free_within(*at))?;
+        let within: HashSet<LayerId> = units.iter().flat_map(|at| self.within(self.entries[*at].layer.id)).collect();
+        let entry = &self.entries[units[0]];
         if matches!(change, Change::Reset) && !self.entries.iter().any(|e| within.contains(&e.layer.id) && e.has_changed_place()) {
-            return Err(format!("layer {id} (`{}`) is not scaled, turned or flipped", entry.name));
+            return Err(format!("{} is not scaled, turned or flipped", entry.called()));
         }
         let nothing = match entry.layer.content {
-            Content::Group { .. } => "has nothing in it that can move",
-            _ => "is one colour everywhere, so it cannot move",
+            _ if units.len() > 1 => "none of these layers can move: each is one colour everywhere, or empty".into(),
+            Content::Group { .. } => format!("{} has nothing in it that can move", entry.called()),
+            _ => format!("{} is one colour everywhere, so it cannot move", entry.called()),
         };
-        let nothing = format!("layer {id} (`{}`) {nothing}", entry.name);
         let mut done = Ok(false);
         self.change(|entries| {
             let entries = entries.iter_mut().filter(|e| within.contains(&e.layer.id));
             done = entries.map(|e| change.apply(&mut e.layer, &mut e.base, false)).try_fold(false, |any, one| one.map(|one| any | one));
         })?;
         if done? { Ok(()) } else { Err(nothing) }
+    }
+
+    /// Changes how a layer looks, unless it is locked.
+    pub(crate) fn look(&mut self, id: i64, f: impl FnOnce(&mut Entry)) -> Result<(), String> {
+        self.free(id)?;
+        self.set(id, f)
+    }
+
+    /// Shows or hides layers.
+    pub(crate) fn show(&mut self, ids: &[i64], visible: bool) -> Result<(), String> {
+        let at: Vec<usize> = ids.iter().map(|id| self.position(*id)).collect::<Result<_, _>>()?;
+        self.change(|entries| at.iter().for_each(|at| entries[*at].layer.visible = visible))
+    }
+
+    pub(crate) fn lock_alpha(&mut self, id: i64, locked: bool) -> Result<(), String> {
+        let e = &self.entries[self.free(id)?];
+        if locked && !matches!(e.layer.content, Content::Pixels { .. }) {
+            return Err(format!("{} has no pixels of its own, so no transparency to lock", e.called()));
+        }
+        self.set(id, |e| e.alpha_locked = locked)
     }
 
     /// Changes one layer in place.
@@ -342,7 +564,7 @@ impl Layers {
 
     /// Runs `f` on a copy and keeps it only if the port would take the result, so a refused command
     /// changes nothing.
-    fn change(&mut self, f: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
+    pub(crate) fn change(&mut self, f: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
         let mut next = Layers { entries: Arc::new(self.entries.to_vec()), ..self.clone() };
         f(Arc::make_mut(&mut next.entries));
         // The port would refuse this too, but it names layers by id only.
@@ -366,7 +588,7 @@ impl Layers {
         Ok(())
     }
 
-    fn position(&self, id: i64) -> Result<usize, String> {
+    pub(crate) fn position(&self, id: i64) -> Result<usize, String> {
         let found = self.entries.iter().position(|e| i64::try_from(e.layer.id.0) == Ok(id));
         found.ok_or_else(|| format!("no layer {id}"))
     }
@@ -384,6 +606,7 @@ impl Layers {
                 Some(e.layer.id)
             }
         };
+        self.check_open(parent)?;
         match above {
             0 => Ok((0, parent)),
             -1 => Ok((self.entries.len(), parent)),
@@ -393,6 +616,7 @@ impl Layers {
                 if parent.is_some() && parent != beside {
                     return Err(format!("layer {id} is not directly in group {group}"));
                 }
+                self.check_open(beside)?;
                 Ok((at + 1, beside))
             }
         }
@@ -421,7 +645,7 @@ mod tests {
         assert_eq!((l.entry(2).unwrap().name.as_str(), l.entry(3).unwrap().name.as_str()), ("Layer 2", "Top"));
         for (id, above, want) in [(1, -1, [2, 3, 1]), (3, 0, [3, 1, 2]), (3, 1, [1, 3, 2]), (1, 2, [2, 1, 3]), (2, 1, [1, 2, 3])] {
             let mut l = l.clone();
-            l.reorder(id, above, 0).unwrap();
+            l.reorder(&[id], above, 0).unwrap();
             assert_eq!(ids(&l), want, "{id} above {above}");
         }
         let mut l = l;
@@ -434,14 +658,17 @@ mod tests {
         let mut l = three();
         l.set(2, |e| e.layer.clip = true).unwrap();
         let before = l.clone();
-        for refused in
-            [l.clone().remove(1), l.clone().reorder(2, 0, 0), l.clone().reorder(1, -1, 0), l.clone().set(1, |e| e.layer.clip = true)]
-        {
+        for refused in [
+            l.clone().remove(&[1]),
+            l.clone().reorder(&[2], 0, 0),
+            l.clone().reorder(&[1], -1, 0),
+            l.clone().set(1, |e| e.layer.clip = true),
+        ] {
             assert!(refused.unwrap_err().contains("is clipped, so it needs a layer below it"));
         }
         assert!(l.set(3, |e| e.layer.opacity = 2.0).unwrap_err().contains("opacity"));
-        assert_eq!(l.remove(9).unwrap_err(), "no layer 9");
-        assert_eq!(l.reorder(3, 3, 0).unwrap_err(), "layer 3 cannot go above itself");
+        assert_eq!(l.remove(&[9]).unwrap_err(), "no layer 9");
+        assert_eq!(l.reorder(&[3], 3, 0).unwrap_err(), "layer 3 cannot go above itself");
         assert!(l.add(Content::pixels([0, 0]), "", 9, 0).is_err());
         assert_eq!(l, before);
     }
@@ -458,7 +685,7 @@ mod tests {
         let mut l = three();
         assert_eq!(l.add(GROUP, "", 1, 0).unwrap(), 4);
         l.add(GROUP, "Inner", -1, 4).unwrap();
-        l.reorder(2, -1, 4).unwrap();
+        l.reorder(&[2], -1, 4).unwrap();
         l.add(Content::pixels([0, 0]), "", 0, 5).unwrap();
         l
     }
@@ -479,7 +706,7 @@ mod tests {
             (5, 0, 0, ["3", "4", " 2", "1", "5", " 6"]),
         ] {
             let mut l = l.clone();
-            l.reorder(id, above, group).unwrap();
+            l.reorder(&[id], above, group).unwrap();
             assert_eq!(tree(&l), want, "{id} above {above} in {group}");
         }
         for (id, above, group, why) in [
@@ -489,14 +716,14 @@ mod tests {
             (3, -1, 1, "layer 1 (`Background`) is not a group"),
             (3, 1, 4, "layer 1 is not directly in group 4"),
         ] {
-            assert_eq!(l.clone().reorder(id, above, group).unwrap_err(), why);
+            assert_eq!(l.clone().reorder(&[id], above, group).unwrap_err(), why);
         }
     }
 
     #[test]
     fn a_group_goes_with_everything_in_it() {
         let mut l = grouped();
-        l.remove(4).unwrap();
+        l.remove(&[4]).unwrap();
         assert_eq!((tree(&l), l.next), (vec!["3".to_string(), "1".into()], 7));
     }
 
@@ -505,9 +732,9 @@ mod tests {
         let mut l = grouped();
         assert!(l.set(6, |e| e.layer.clip = true).unwrap_err().contains("layer 6 (`Layer 6`) is clipped"));
         assert!(l.set(3, |e| e.layer.clip = true).unwrap_err().ends_with("and group 4 (`Group 4`) below it is pass-through"));
-        l.reorder(3, 6, 0).unwrap();
+        l.reorder(&[3], 6, 0).unwrap();
         l.set(3, |e| e.layer.clip = true).unwrap();
-        assert!(l.reorder(6, -1, 0).unwrap_err().contains("layer 3 (`Top`) is clipped"));
+        assert!(l.reorder(&[6], -1, 0).unwrap_err().contains("layer 3 (`Top`) is clipped"));
     }
 
     #[test]
@@ -515,16 +742,16 @@ mod tests {
         let selected = |l: &Layers| l.selected().map(|e| e.layer.id.0);
         let mut l = grouped();
         assert_eq!(selected(&l), Some(6), "the last one added");
-        assert_eq!(l.select(9, false).unwrap_err(), "no layer 9");
-        l.remove(3).unwrap();
+        assert_eq!(l.select(9, false, How::Only).unwrap_err(), "no layer 9");
+        l.remove(&[3]).unwrap();
         assert_eq!(selected(&l), Some(6), "another one went");
-        l.remove(6).unwrap();
+        l.remove(&[6]).unwrap();
         assert_eq!(selected(&l), Some(5), "the group it was in");
-        l.remove(5).unwrap();
+        l.remove(&[5]).unwrap();
         assert_eq!(selected(&l), Some(2), "the one above");
-        l.remove(4).unwrap();
+        l.remove(&[4]).unwrap();
         assert_eq!(selected(&l), Some(1), "the one below its group");
-        l.remove(1).unwrap();
+        l.remove(&[1]).unwrap();
         assert_eq!((selected(&l), l.rows().len()), (None, 0));
     }
 }

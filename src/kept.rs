@@ -9,7 +9,8 @@
 //! the raster port has them, one after the other.
 
 use crate::layers::{BACKGROUND, Layers};
-use crate::painting::{Moments, Painted, Place, Strokes, changes};
+use crate::merging::Merged;
+use crate::painting::{Moments, Origin, Painted, Place, Strokes, changes};
 use abyss_hadal_app::Kept;
 use abyss_hadal_port_raster::{Depth, LayerId, LayerTiles, Plane, check_tile_position};
 use brush_model::text::{write_brush, write_symmetry};
@@ -35,7 +36,7 @@ struct Header {
 }
 
 /// The tiles of a layer or a mask after its first `strokes` strokes, where they differ from what it was
-/// before the first: nothing, or the opened image.
+/// before the first: nothing, or the opened image. A merged layer has some without any strokes too.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     layer: u64,
@@ -59,8 +60,8 @@ pub(crate) fn write<'a>(
     let mut header = Header { format: FORMAT, tiles: vec![], moments: vec![] };
     let mut parts: Vec<Arc<[u8]>> = vec![];
     let mut known = HashMap::new();
-    let mut add = |(layer, plane): Place, strokes: usize, digest: &str, tiles: &LayerTiles| {
-        let before = if (layer, plane) == (BACKGROUND, Plane::Pixels) { background } else { &nothing };
+    let mut add = |(layer, plane): Place, from: &Origin, strokes: usize, digest: &str, tiles: &LayerTiles| {
+        let before = if *from == Origin::Image { background } else { &nothing };
         let mut bytes = 0;
         let mut index = |t: Arc<[u8]>| {
             *known.entry(t.as_ptr()).or_insert_with(|| {
@@ -75,9 +76,9 @@ pub(crate) fn write<'a>(
         header.moments.push(Saved { layer: layer.0, mask, strokes, digest: digest.into(), at });
         bytes
     };
-    let painted: Vec<_> = painted.iter().filter(|(_, s)| !s.is_empty()).map(|(place, s)| (*place, s, digests(s))).collect();
+    let painted: Vec<_> = painted.iter().filter(|(_, s)| s.is_made()).map(|(place, s)| (*place, s, digests(place.0, s))).collect();
     for (place, strokes, digests) in &painted {
-        add(*place, strokes.len(), digests.last()?, tiles(*place)?);
+        add(*place, strokes.from(), strokes.len(), digests.last()?, tiles(*place)?);
     }
     let mut left = MAX_BACK;
     'all: for (place, strokes, digests) in &painted {
@@ -86,7 +87,7 @@ pub(crate) fn write<'a>(
         for (n, tiles) in moments.before(*place, strokes) {
             if strokes.len() - n >= back {
                 back = 2 * (strokes.len() - n);
-                left = left.saturating_sub(add(*place, n, &digests[n - 1], tiles));
+                left = left.saturating_sub(add(*place, strokes.from(), n, &digests[n], tiles));
                 if left == 0 {
                     break 'all;
                 }
@@ -119,16 +120,16 @@ pub(crate) fn read(path: &Path, want: &Layers, depth: Depth, background: &LayerT
         tiles.push(tile.into());
         rest = more;
     }
-    let digests: BTreeMap<Place, (&Strokes, Vec<String>)> = want.places().map(|(place, s)| (place, (s, digests(s)))).collect();
+    let digests: BTreeMap<Place, (&Strokes, Vec<String>)> = want.places().map(|(place, s)| (place, (s, digests(place.0, s)))).collect();
     let mut out = vec![];
     for m in header.moments {
         let place = (LayerId(m.layer), m.mask.map_or(Plane::Pixels, Plane::Mask));
         let Some((strokes, digests)) = digests.get(&place) else { continue };
         // Painted by other strokes: someone changed the history in the file.
-        if m.strokes.checked_sub(1).and_then(|last| digests.get(last)) != Some(&m.digest) {
+        if digests.get(m.strokes) != Some(&m.digest) || !(m.strokes > 0 || strokes.is_merged()) {
             continue;
         }
-        let mut has = if place == (BACKGROUND, Plane::Pixels) { background.clone() } else { LayerTiles::new() };
+        let mut has = if *strokes.from() == Origin::Image { background.clone() } else { LayerTiles::new() };
         for (x, y, tile) in m.at {
             check_tile_position(x, y).map_err(|e| e.to_string())?;
             let Some(tile) = tile else {
@@ -143,26 +144,47 @@ pub(crate) fn read(path: &Path, want: &Layers, depth: Depth, background: &LayerT
     Ok(out)
 }
 
-/// For each stroke, a digest of it and all before it.
-fn digests(strokes: &Strokes) -> Vec<String> {
+/// A digest of what a layer or a mask was before its first stroke, and for each stroke one of it and all
+/// before it.
+fn digests(layer: LayerId, strokes: &Strokes) -> Vec<String> {
     let mut all = Sha256::new();
-    let hex = |d: Sha256| d.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    strokes
-        .painted()
-        .map(|Painted { stroke, at, canvas }| {
-            add_stroke(&mut all, stroke);
-            // Left out where it says nothing, so that documents from before layers could move still fit.
-            if *at != [0, 0] {
-                all.update(b"at");
-                at.iter().for_each(|v| all.update(v.to_le_bytes()));
-            }
-            if let Some(size) = canvas {
-                all.update(b"canvas");
-                size.iter().for_each(|v| all.update(v.to_le_bytes()));
-            }
-            hex(all.clone())
-        })
-        .collect()
+    let hex = |d: &Sha256| d.clone().finalize().iter().map(|b| format!("{b:02x}")).collect();
+    match strokes.from() {
+        Origin::Nothing => {}
+        // Left out where it always was so, so that documents from before layers could be copied still fit.
+        Origin::Image if layer == BACKGROUND => {}
+        Origin::Image => all.update(b"image"),
+        Origin::Merged(m) => {
+            all.update(b"merged");
+            all.update(m.digest.get_or_init(|| hex(&of_merged(m))));
+        }
+    }
+    let mut out = vec![hex(&all)];
+    for Painted { stroke, at, canvas } in strokes.painted() {
+        add_stroke(&mut all, stroke);
+        // Left out where it says nothing, so that documents from before layers could move still fit.
+        if *at != [0, 0] {
+            all.update(b"at");
+            at.iter().for_each(|v| all.update(v.to_le_bytes()));
+        }
+        if let Some(size) = canvas {
+            all.update(b"canvas");
+            size.iter().for_each(|v| all.update(v.to_le_bytes()));
+        }
+        out.push(hex(&all));
+    }
+    out
+}
+
+fn of_merged(m: &Merged) -> Sha256 {
+    let mut all = Sha256::new();
+    // Text that changes with another version only costs making the tiles again.
+    all.update(format!("{:?} {:?}", m.canvas(), m.graph()));
+    for ((layer, plane), strokes) in m.places() {
+        all.update(format!("{layer:?} {plane:?}"));
+        all.update(digests(layer, strokes).last().expect("there is always one"));
+    }
+    all
 }
 
 fn add_stroke(all: &mut Sha256, stroke: &Stroke) {
