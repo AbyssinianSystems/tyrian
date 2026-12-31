@@ -56,6 +56,9 @@ const ANCHORS: &str = "tyrian.anchors";
 /// The command that crops, which Hadal's crop tool runs.
 pub(crate) const CROP: &str = "tyrian.crop";
 
+/// The command that adds a picture as a layer, which Hadal runs for a file that is dropped on the canvas.
+pub(crate) const PLACE: &str = "tyrian.place_image";
+
 /// What of the picture stays in place when the canvas changes size: its name, how the form shows it, and
 /// how much of the new space goes to its left and above it, in halves.
 const SIDES: [(&str, &str, [i64; 2]); 9] = [
@@ -287,6 +290,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
     );
     register_together(r);
     register_places(r);
+    register_place(r, images_too);
     register_image(r, images_too);
     let mask = |id, title, help| edit(id, title, help).param(layer());
     r.register_when(
@@ -479,13 +483,33 @@ fn register_places(r: &mut Commands<Layers>) {
     );
 }
 
+/// How large the canvas is. It only looks into the file while the engine has not read it, as when a saved document
+/// opens.
+fn size_of(images: &Arc<dyn Images>) -> impl Fn(&Layers) -> Result<[u32; 2], String> + Clone + Send + Sync + 'static {
+    let images = images.clone();
+    move |l| l.size(|path| images.size(path).map(|(w, h)| [w, h]))
+}
+
+fn register_place(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
+    let (canvas, images) = (size_of(images), images.clone());
+    let help = "Adds a picture as a layer in the middle of the canvas, at its own size. The document keeps a copy of the file";
+    r.register(
+        edit(PLACE, "Place image", help)
+            .param(ParamSpec::required("path", ParamKind::Path, "A PNG, JPEG, TIFF or WebP file").kept("name"))
+            .param(ParamSpec::optional("name", ParamKind::Text, Value::Text(String::new()), "Its name; empty for the file's"))
+            .param(above())
+            .param(group()),
+        move |l, a| {
+            let (path, name) = (Path::new(a.text("path")), a.text("name"));
+            let (w, h) = images.size(path).map_err(|e| format!("cannot place `{name}`: {e}"))?;
+            l.place(path, [w, h], canvas(l)?, name, [a.int("above"), a.int("group")])
+        },
+    );
+}
+
 /// The commands that change the whole image: the canvas and everything on it.
 fn register_image(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
-    // Only looks into the file while the engine has not read it, as when a saved document opens.
-    let size = {
-        let images = images.clone();
-        move |l: &Layers| l.size(|path| images.size(path).map(|(w, h)| [w, h]))
-    };
+    let size = size_of(images);
     let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
     let side = |name, help| ParamSpec::required(name, ParamKind::Int { min: Some(1), max: None }, help);
     let look = size.clone();

@@ -14,6 +14,6 @@ workspace = true
 
 # The revision of the root Cargo.toml.
 [dependencies]
-abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "55440f7b5ee6ffac0958cf8c1ae0df60fe039fe0" }
-abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "55440f7b5ee6ffac0958cf8c1ae0df60fe039fe0" }
-port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "55440f7b5ee6ffac0958cf8c1ae0df60fe039fe0" }
+abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "8371aea7a67975cbc791921d810a08bc9b5b06ee" }
+abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "8371aea7a67975cbc791921d810a08bc9b5b06ee" }
+port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "8371aea7a67975cbc791921d810a08bc9b5b06ee" }

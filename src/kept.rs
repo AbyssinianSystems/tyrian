@@ -36,7 +36,7 @@ struct Header {
 }
 
 /// The tiles of a layer or a mask after its first `strokes` strokes, where they differ from what it was
-/// before the first: nothing, or the opened image. A merged layer has some without any strokes too.
+/// before the first: nothing, or the opened or placed picture. A merged layer has some without any strokes too.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     layer: u64,
@@ -48,20 +48,19 @@ struct Saved {
     at: Vec<(i32, i32, Option<usize>)>,
 }
 
-/// The file for `painted`: the strokes on each layer and mask, whose tiles are `tiles`. `background` is the
-/// opened image, and `moments` has the tiles from before. `None` if nothing was painted.
+/// The file for `painted`: the strokes on each layer and mask, whose tiles are `tiles`. `first` has the
+/// pictures they are on, and what is on another one is left out. `moments` has the tiles from before. `None` if
+/// nothing was painted.
 pub(crate) fn write<'a>(
     painted: &BTreeMap<Place, Strokes>,
     tiles: impl Fn(Place) -> Option<&'a LayerTiles>,
-    background: &LayerTiles,
+    first: impl Fn(&Origin) -> Option<&'a LayerTiles>,
     moments: &Moments,
 ) -> Option<Kept> {
-    let nothing = LayerTiles::new();
     let mut header = Header { format: FORMAT, tiles: vec![], moments: vec![] };
     let mut parts: Vec<Arc<[u8]>> = vec![];
     let mut known = HashMap::new();
-    let mut add = |(layer, plane): Place, from: &Origin, strokes: usize, digest: &str, tiles: &LayerTiles| {
-        let before = if *from == Origin::Image { background } else { &nothing };
+    let mut add = |(layer, plane): Place, before: &LayerTiles, strokes: usize, digest: &str, tiles: &LayerTiles| {
         let mut bytes = 0;
         let mut index = |t: Arc<[u8]>| {
             *known.entry(t.as_ptr()).or_insert_with(|| {
@@ -76,18 +75,24 @@ pub(crate) fn write<'a>(
         header.moments.push(Saved { layer: layer.0, mask, strokes, digest: digest.into(), at });
         bytes
     };
-    let painted: Vec<_> = painted.iter().filter(|(_, s)| s.is_made()).map(|(place, s)| (*place, s, digests(place.0, s))).collect();
-    for (place, strokes, digests) in &painted {
-        add(*place, strokes.from(), strokes.len(), digests.last()?, tiles(*place)?);
+    let nothing = LayerTiles::new();
+    let before = |s: &Strokes| match s.from() {
+        Origin::Nothing | Origin::Merged(_) => Some(&nothing),
+        from => first(from),
+    };
+    let painted = painted.iter().filter(|(_, s)| s.is_made());
+    let painted: Vec<_> = painted.filter_map(|(place, s)| Some((*place, s, before(s)?, digests(place.0, s)))).collect();
+    for (place, strokes, before, digests) in &painted {
+        add(*place, before, strokes.len(), digests.last()?, tiles(*place)?);
     }
     let mut left = MAX_BACK;
-    'all: for (place, strokes, digests) in &painted {
+    'all: for (place, strokes, before, digests) in &painted {
         // Twice as far back each time, so going back paints no more strokes again than it takes away.
         let mut back = 1;
         for (n, tiles) in moments.before(*place, strokes) {
             if strokes.len() - n >= back {
                 back = 2 * (strokes.len() - n);
-                left = left.saturating_sub(add(*place, strokes.from(), n, &digests[n], tiles));
+                left = left.saturating_sub(add(*place, before, n, &digests[n], tiles));
                 if left == 0 {
                     break 'all;
                 }
@@ -103,8 +108,14 @@ pub(crate) fn write<'a>(
     Some(Kept(parts))
 }
 
-/// The moments in the file at `path` that are on the way to `want`.
-pub(crate) fn read(path: &Path, want: &Layers, depth: Depth, background: &LayerTiles) -> Result<Vec<(Place, Strokes, LayerTiles)>, String> {
+/// The moments in the file at `path` that are on the way to `want`. `first` gives what a layer was before its
+/// first stroke.
+pub(crate) fn read(
+    path: &Path,
+    want: &Layers,
+    depth: Depth,
+    mut first: impl FnMut(&Origin) -> Result<LayerTiles, String>,
+) -> Result<Vec<(Place, Strokes, LayerTiles)>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let short = "it is cut short";
     let (len, rest) = bytes.split_first_chunk::<8>().ok_or(short)?;
@@ -129,7 +140,8 @@ pub(crate) fn read(path: &Path, want: &Layers, depth: Depth, background: &LayerT
         if digests.get(m.strokes) != Some(&m.digest) || !(m.strokes > 0 || strokes.is_merged()) {
             continue;
         }
-        let mut has = if *strokes.from() == Origin::Image { background.clone() } else { LayerTiles::new() };
+        // The layer itself says what is wrong with its picture.
+        let Ok(mut has) = first(strokes.from()) else { continue };
         for (x, y, tile) in m.at {
             check_tile_position(x, y).map_err(|e| e.to_string())?;
             let Some(tile) = tile else {
@@ -154,6 +166,10 @@ fn digests(layer: LayerId, strokes: &Strokes) -> Vec<String> {
         // Left out where it always was so, so that documents from before layers could be copied still fit.
         Origin::Image if layer == BACKGROUND => {}
         Origin::Image => all.update(b"image"),
+        Origin::Placed(p) => {
+            all.update(b"placed");
+            all.update(name_in_document(&p.path));
+        }
         Origin::Merged(m) => {
             all.update(b"merged");
             all.update(m.digest.get_or_init(|| hex(&of_merged(m))));
@@ -187,13 +203,16 @@ fn of_merged(m: &Merged) -> Sha256 {
     all
 }
 
+/// What a file is called without its folder, which is another one each time the document is open. Hadal names the
+/// file by what is in it.
+fn name_in_document(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
 fn add_stroke(all: &mut Sha256, stroke: &Stroke) {
     let mut brush = stroke.setup.brush.clone();
     for image in brush.images_mut().into_iter().flatten() {
-        // The folder is another one each time the document is open. Hadal names the file by what is in it.
-        if let Some(name) = Path::new(image.as_str()).file_name().map(|n| n.to_string_lossy().into_owned()) {
-            *image = name;
-        }
+        *image = name_in_document(Path::new(image.as_str()));
     }
     for text in [write_brush(&brush), write_symmetry(&stroke.setup.symmetry)] {
         all.update((text.len() as u64).to_le_bytes());
@@ -254,14 +273,14 @@ mod tests {
         let mut moments = Moments::default();
         let place = (PAINT, Plane::Pixels);
         moments.add(place, painted[&place].first(1), &LayerTiles::new(), LayerTiles::from([((0, 0), tile(8, Plane::Pixels))]));
-        let Kept(parts) = write(&painted, |p| tiles.get(&p), &background, &moments).unwrap();
+        let Kept(parts) = write(&painted, |p| tiles.get(&p), |_| Some(&background), &moments).unwrap();
         (background, tiles, parts.concat())
     }
 
     fn read_bytes(bytes: &[u8], want: &Layers, depth: Depth) -> Result<Vec<(Place, Strokes, LayerTiles)>, String> {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("kept"), bytes).unwrap();
-        read(&d.path().join("kept"), want, depth, &kept().0)
+        read(&d.path().join("kept"), want, depth, |from| Ok(if *from == Origin::Image { kept().0 } else { LayerTiles::new() }))
     }
 
     #[test]
@@ -302,6 +321,6 @@ mod tests {
         let newer = br#"{"format":2}"#;
         let newer = [&(newer.len() as u64).to_le_bytes()[..], newer].concat();
         assert!(read_bytes(&newer, &want, Depth::U8).unwrap_err().contains("another version"));
-        assert!(write(&BTreeMap::new(), |_| None, &LayerTiles::new(), &Moments::default()).is_none());
+        assert!(write(&BTreeMap::new(), |_| None, |_| None, &Moments::default()).is_none());
     }
 }

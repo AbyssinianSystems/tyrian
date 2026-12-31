@@ -16,6 +16,7 @@ mod merging;
 mod moving;
 mod painting;
 mod panel;
+mod placing;
 mod thumbnails;
 
 pub use commands::{blend_label, blend_modes};
@@ -63,7 +64,7 @@ impl App for Tyrian {
 
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
-        6
+        7
     }
 
     fn commands(&self, r: &mut Commands<Layers>) {
@@ -96,6 +97,10 @@ impl App for Tyrian {
 
     fn crop(&self) -> Option<&'static str> {
         Some(commands::CROP)
+    }
+
+    fn place(&self) -> Option<&'static str> {
+        Some(commands::PLACE)
     }
 
     fn painter(&self) -> Option<&dyn Painter<Layers>> {

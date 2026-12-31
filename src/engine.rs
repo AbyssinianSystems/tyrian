@@ -16,6 +16,7 @@ use crate::layers::{Layers, is_mask_inverted};
 use crate::merging::Merged;
 use crate::moving::transform_of;
 use crate::painting::{Moments, Origin, Painted, Pictures, Place, Strokes, changes, for_mask, keeping_alpha};
+use crate::placing::Ready;
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_app::{
     Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ExportTo, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
@@ -94,6 +95,8 @@ struct Held {
     /// The stroke that is open in `doc`.
     open: Option<Open>,
     moments: Moments,
+    /// The pictures placed in it.
+    placed: Ready,
     /// Canvas tiles to render again.
     stale: BTreeSet<(u32, u32)>,
     /// What the canvas shows. The shell gets snapshots, which share the tiles.
@@ -206,6 +209,7 @@ impl RasterEngine {
             painted: BTreeMap::new(),
             open: None,
             moments: Moments::default(),
+            placed: Ready::default(),
             stale: BTreeSet::new(),
             pixels: None,
             thumbnails: BTreeMap::new(),
@@ -373,6 +377,15 @@ impl Held {
         (changed || !had.is_empty()).then(|| self.thumbnails.iter().map(|(place, (_, t))| (target(*place), t.clone())).collect())
     }
 
+    /// What a layer is before its first stroke. Not for a merged one, which the engine makes.
+    fn first(&mut self, images: &dyn Images, from: &Origin) -> Result<LayerTiles, String> {
+        match from {
+            Origin::Image => Ok(self.background.clone()),
+            Origin::Placed(p) => self.placed.tiles(images, p, &self.spec),
+            Origin::Nothing | Origin::Merged(_) => Ok(LayerTiles::new()),
+        }
+    }
+
     /// The tiles of a layer or a mask as `doc` has them.
     fn tiles(&self, (layer, plane): Place) -> LayerTiles {
         self.doc.as_ref().and_then(|d| d.tiles(layer, plane)).cloned().unwrap_or_default()
@@ -443,7 +456,7 @@ impl Hand<'_> {
     }
 
     /// Gives a layer or a mask the tiles it has after `want`: from the nearest moment that is kept, or
-    /// from the opened image or the layers it was merged from, and then by painting what is left.
+    /// from the opened image, the picture that was placed or the layers it was merged from, and then by painting what is left.
     fn bring_strokes(&mut self, held: &mut Held, place: Place, want: &Strokes) -> Result<(), String> {
         if held.painted.get(&place) == Some(want) {
             return Ok(());
@@ -462,8 +475,10 @@ impl Hand<'_> {
         let from = match (there, kept) {
             (Some(there), kept) if kept.as_ref().is_none_or(|(n, _)| *n <= there) => there,
             (_, kept) => {
-                let first = || if *want.from() == Origin::Image { held.background.clone() } else { LayerTiles::new() };
-                let (from, tiles) = kept.unwrap_or_else(|| (0, first()));
+                let (from, tiles) = match kept {
+                    Some(kept) => kept,
+                    None => (0, held.first(self.images, want.from())?),
+                };
                 let edits = changes(&held.tiles(place), &tiles);
                 if !edits.is_empty() {
                     let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, edits));
@@ -672,7 +687,7 @@ impl PortEngine<Layers> for RasterEngine {
             let read = |mut held: Held| {
                 layers.opened(held.file);
                 if let Some(path) = &kept {
-                    match kept::read(path, &layers, held.spec.depth, &held.background) {
+                    match kept::read(path, &layers, held.spec.depth, |from| held.first(&*self.images, from)) {
                         Ok(moments) => held.moments.open(moments),
                         Err(e) => tracing::warn!("painting {name} again, because its painted tiles do not read: {e}"),
                     }
@@ -688,8 +703,13 @@ impl PortEngine<Layers> for RasterEngine {
                     docs.refuse(id);
                 }
                 first = first.and(Err(format!("{}: {e}", source.display())));
-            } else if let Some(notice) = self.docs.get_mut(&id).and_then(|held| held.notice.take()) {
-                docs.say(format!("Opened {name}. {notice}"));
+            } else if let Some(held) = self.docs.get_mut(&id) {
+                if let Some(notice) = held.notice.take() {
+                    docs.say(format!("Opened {name}. {notice}"));
+                }
+                // Those of a document that opens were said when they were placed.
+                let placed = std::mem::take(&mut held.placed.notices);
+                placed.into_iter().filter(|_| !new).for_each(|n| docs.say(n));
             }
         }
         first
@@ -733,9 +753,14 @@ impl PortEngine<Layers> for RasterEngine {
 
     /// The painted tiles. Those a lost adapter had are painted again first, so it may keep none.
     fn keep(&mut self, id: DocId) -> Option<Kept> {
-        let held = self.docs.get(&id)?;
+        let held = self.docs.get_mut(&id)?;
+        let painted = held.painted.clone();
+        // Read again if they are no longer there. What cannot be read is not kept.
+        let first = painted.values().filter(|s| !s.is_empty()).filter_map(|s| Some((s.from(), held.first(&*self.images, s.from()).ok()?)));
+        let first: Vec<_> = first.collect();
+        let first = |from: &Origin| first.iter().find(|(f, _)| *f == from).map(|(_, tiles)| tiles);
         let doc = held.doc.as_ref()?;
-        kept::write(&held.painted, |(layer, plane)| doc.tiles(layer, plane), &held.background, &held.moments)
+        kept::write(&painted, |(layer, plane)| doc.tiles(layer, plane), first, &held.moments)
     }
 
     /// The image adapter's too: it decodes and encodes what this engine exports (hadal ADR-028).
@@ -806,7 +831,7 @@ fn ended(r: &Running) -> Option<String> {
 }
 
 /// `colour` is the one description the image host found usable, or none.
-fn color_space(colour: &Colour, depth: Depth) -> ColorSpace {
+pub(crate) fn color_space(colour: &Colour, depth: Depth) -> ColorSpace {
     match colour {
         Colour { cicp: Some(cicp), .. } => ColorSpace::Cicp(*cicp),
         Colour { icc: Some(icc), .. } => ColorSpace::Icc(icc.clone()),

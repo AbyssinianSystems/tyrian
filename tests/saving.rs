@@ -404,3 +404,65 @@ fn merged_copied_and_locked_layers_are_kept() {
         t.run("app.quit", &[]);
     }
 }
+
+#[test]
+fn placed_pictures_are_kept_when_their_files_go() {
+    let d = tempfile::tempdir().unwrap();
+    let (source, placed) = (d.path().join("in.png"), d.path().join("Sunset.png"));
+    grey(&source, |x, y| x > y);
+    picture(&placed);
+    let mut t = Test::new(d.path());
+    t.path("file.open", &source);
+    t.run("tyrian.resize_canvas", &[("width", Value::Int(400)), ("height", Value::Int(320))]);
+    let mut states = vec![t.shown()];
+    let mut step = |t: &mut Test, f: &dyn Fn(&mut Test)| {
+        f(t);
+        states.push(t.shown());
+    };
+    step(&mut t, &|t| t.path("tyrian.place_image", &placed));
+    // Another picture under the same name, and then none at all.
+    grey(&placed, |x, _| x % 2 == 0);
+    step(&mut t, &|t| t.path("tyrian.place_image", &placed));
+    std::fs::remove_file(&placed).unwrap();
+    step(&mut t, &|t| t.stroke(2, -1, "size=60 color=1,0,0 opacity=0.6", &line(9, 80.0)));
+    step(&mut t, &|t| t.stroke(3, -1, "size=9 color=0,0,1", &line(9, 160.0)));
+    step(&mut t, &|t| drop(t.run("tyrian.duplicate_layer", &[("layer", Value::Int(2))])));
+    let last = states.len() - 1;
+    let names = |t: &Test| {
+        let layers = t.docs.state(t.s.active_doc().unwrap().id()).unwrap();
+        layers.entries().iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&t), ["Background", "Sunset", "Sunset copy", "Sunset"]);
+    let recipe = d.path().join("r/look.hcl");
+    t.path("history.export_recipe", &recipe);
+    // After a crash, and saved.
+    drop(t);
+    let mut t = Test::new(d.path());
+    t.run("doc.recover", &[]);
+    assert!(t.shown() == states[last]);
+    t.path("file.save_as", &d.path().join("one"));
+    t.run("app.quit", &[]);
+    drop(t);
+    std::fs::rename(d.path().join("one.tyr"), d.path().join("moved.tyr")).unwrap();
+    let mut t = Test::new(d.path());
+    let said = t.run("file.open", &[("path", text(d.path().join("moved.tyr").to_str().unwrap()))]);
+    assert!(!said.contains("became"), "that was said when it was placed: {said}");
+    assert_eq!((t.painted(), names(&t).len()), (0, 4), "nothing is painted again");
+    assert!(t.shown() == states[last]);
+    for n in (0..last).rev() {
+        t.run("history.undo", &[]);
+        assert!(t.shown() == states[n], "undo to {n}");
+    }
+    for (n, state) in states.iter().enumerate().skip(1) {
+        t.run("history.redo", &[]);
+        assert!(t.shown() == *state, "redo to {n}");
+    }
+    t.run("app.quit", &[]);
+    drop(t);
+    // The recipe, in another place.
+    std::fs::rename(d.path().join("r"), d.path().join("elsewhere")).unwrap();
+    let mut t = Test::new(d.path());
+    t.path("file.open", &source);
+    t.path("recipe.apply", &d.path().join("elsewhere/look.hcl"));
+    assert!(t.shown() == states[last]);
+}

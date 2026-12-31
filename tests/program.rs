@@ -42,6 +42,7 @@ fn hadal_can_run_it() {
     let edits = vec![
         Invocation::new("tyrian.add_fill_layer").arg("color", text("#3080C080")),
         Invocation::new("tyrian.add_layer"),
+        Invocation::new("tyrian.place_image").arg("path", text(document.to_str().unwrap())).arg("above", Value::Int(1)),
         Invocation::new("tyrian.add_fill_layer").arg("color", text("#C0302040")),
     ];
     Subject { program, document, edits, images: Some(images) }.check();
