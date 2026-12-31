@@ -1653,7 +1653,7 @@ fn a_layer_that_cannot_move_says_why() {
     for (edit, why) in [
         (move_by(9, 1, 1), "no layer 9"),
         (move_by(2, 1, 1), "layer 2 (`Sky`) is one colour everywhere, so it cannot move"),
-        (move_by(3, 1, 1), "layer 3 (`Set`) has nothing in it that can move"),
+        (move_by(3, 1, 1), "group 3 (`Set`) has nothing in it that can move"),
         (move_by(1, i64::from(i32::MAX) + 1, 0), "too far from the canvas"),
         (move_by(1, 0, i64::from(i32::MAX)), "is past"),
         (wide(0.0, &[]), "width"),
@@ -1884,4 +1884,451 @@ fn image_edits_that_make_no_sense_say_why() {
     s.run(&crop(0, 0, 10, 20)).unwrap();
     s.run(&rotate_image(90.0)).unwrap();
     assert_eq!(canvas(&s), [20, 10]);
+}
+
+/// Whether two pictures look the same: premultiplied, each sample at most `most` of 255 apart.
+fn alike(what: &str, a: &[[u8; 4]], b: &[[u8; 4]], most: f64) {
+    let part = |px: [u8; 4], c: usize| if c == 3 { f64::from(px[3]) } else { f64::from(px[c]) * f64::from(px[3]) / 255.0 };
+    let apart = |i: usize| (0..4).map(|c| (part(a[i], c) - part(b[i], c)).abs()).fold(0.0, f64::max);
+    assert_eq!(a.len(), b.len(), "{what}");
+    let worst = (0..a.len()).max_by(|i, j| apart(*i).total_cmp(&apart(*j))).unwrap();
+    assert!(apart(worst) <= most, "{what}: pixel {} was {:?} and is {:?}", worst, a[worst], b[worst]);
+}
+
+fn ints(id: &str, args: &[(&str, i64)]) -> Invocation {
+    args.iter().fold(Invocation::new(id), |i, (k, v)| i.arg(k, Value::Int(*v)))
+}
+
+fn these(id: &str, layers: &str) -> Invocation {
+    cmd(id, &[("layers", text(layers))])
+}
+
+fn blend(layer: i64, mode: &str) -> Invocation {
+    on_layer("tyrian.set_layer_blend", layer, &[("mode", text(mode))])
+}
+
+fn opacity(layer: i64, v: f64) -> Invocation {
+    on_layer("tyrian.set_layer_opacity", layer, &[("opacity", Value::Float(v))])
+}
+
+fn flag(id: &str, layer: i64, name: &str, v: bool) -> Invocation {
+    on_layer(id, layer, &[(name, Value::Bool(v))])
+}
+
+const SOFT_BLUE: &str = "size=120 hardness=0.2 color=0,0.2,1 opacity=0.7";
+
+/// Top to bottom: 5 (soft), group 4 with 3 (a masked, turned layer) in it, 2 (red), 1 (the picture).
+fn stacked(s: &mut Suite) {
+    for inv in [
+        cmd("tyrian.add_layer", &[]),
+        stroke(2, RED, &points(9, 100.0)),
+        cmd("tyrian.add_layer", &[]),
+        stroke(3, SOFT_BLUE, &points(9, 130.0)),
+        ints("tyrian.add_mask", &[("layer", 3)]),
+        on_mask(3, "size=50 hardness=0.5 color=0,0,0", &points(9, 160.0)),
+        around("tyrian.rotate_layer", 3, &[("degrees", Value::Float(20.0))]),
+        these("tyrian.group_layers", "3"),
+        opacity(4, 0.8),
+        cmd("tyrian.add_layer", &[]),
+        stroke(5, SOFT_BLUE, &points(9, 90.0)),
+        opacity(5, 0.6),
+    ] {
+        s.run(&inv).unwrap_or_else(|e| panic!("{inv:?}: {e}"));
+    }
+    assert_eq!(rows(s), [(5, 0), (4, 0), (3, 1), (2, 0), (1, 0)]);
+}
+
+#[test]
+fn a_copy_looks_like_its_layer() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    stacked(&mut s);
+    let before = shown(&s);
+    watch.take();
+    // A copy alone shows what the original did: the group, a layer, and the picture itself.
+    for (id, copy) in [(4, 6), (2, 6), (1, 6)] {
+        run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(id))]);
+        let l = layers(&s);
+        assert_eq!((l.selected().unwrap().layer.id.0, l.entry(copy).unwrap().name.ends_with(" copy")), (copy, true));
+        assert_eq!(watch.count("begin"), 0, "the copy shares the tiles");
+        run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(id))]);
+        assert!(shown(&s) == before, "the copy of {id}");
+        run(&mut s, "history.undo", &[]);
+        run(&mut s, "history.undo", &[]);
+        assert!(shown(&s) == before && rows(&s).len() == 5);
+    }
+    // The group brings a layer of its own along, and each can be painted on without the other.
+    run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(4)), ("name", text("Twin"))]);
+    assert_eq!(rows(&s), [(5, 0), (6, 0), (7, 1), (4, 0), (3, 1), (2, 0), (1, 0)]);
+    run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(2))]);
+    s.run(&stroke(8, SOFT_BLUE, &points(9, 200.0))).unwrap();
+    let l = layers(&s);
+    assert_eq!((l.entry(6).unwrap().name.as_str(), l.entry(2).unwrap().strokes.len(), l.entry(8).unwrap().strokes.len()), ("Twin", 1, 2));
+}
+
+#[test]
+fn a_copy_leaves_clipped_layers_where_they_are() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    for _ in 0..3 {
+        run(&mut s, "tyrian.add_layer", &[]);
+    }
+    s.run(&flag("tyrian.set_layer_clip", 3, "clip", true)).unwrap();
+    run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(2))]);
+    assert_eq!(rows(&s), [(4, 0), (5, 0), (3, 0), (2, 0), (1, 0)], "above what is clipped to it");
+    run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(3))]);
+    assert_eq!(rows(&s), [(4, 0), (5, 0), (6, 0), (3, 0), (2, 0), (1, 0)]);
+    assert!(layers(&s).entry(6).unwrap().layer.clip);
+}
+
+/// Merges in `s`, and checks that the picture stays, also when it is undone and done again.
+fn merges(s: &mut Suite, what: &str, merge: &Invocation, left: &[(u64, usize)]) {
+    let before = (layers(s), shown(s));
+    s.run(merge).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(rows(s), left, "{what}");
+    let after = (layers(s), shown(s));
+    alike(what, &before.1, &after.1, 1.0);
+    run(s, "history.undo", &[]);
+    assert!((layers(s), shown(s)) == before, "{what} undone");
+    run(s, "history.redo", &[]);
+    assert!((layers(s), shown(s)) == after, "{what} done again");
+}
+
+#[test]
+fn a_merged_picture_looks_the_same() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let down = |id| ints("tyrian.merge_down", &[("layer", id)]);
+    let group = ints("tyrian.merge_group", &[("group", 4)]);
+    let clip = |id| flag("tyrian.set_layer_clip", id, "clip", true);
+    let hide = |id| flag("tyrian.set_layer_visible", id, "visible", false);
+    let red_fill = cmd("tyrian.add_fill_layer", &[("color", text("#FF000080"))]);
+    let all = [(5, 0), (4, 0), (3, 1), (2, 0), (1, 0)];
+    let without = |ids: &[u64]| all.into_iter().filter(|(id, _)| !ids.contains(id)).collect::<Vec<_>>();
+    let cases = [
+        ("onto the picture", vec![], down(2), without(&[2])),
+        ("a mode with nothing below", vec![blend(2, "multiply"), blend(1, "screen")], down(2), without(&[2])),
+        ("over a group", vec![], down(5), vec![(4, 0), (2, 0), (1, 0)]),
+        (
+            "dissolve",
+            vec![blend(5, "dissolve"), blend(2, "dissolve"), opacity(2, 0.5)],
+            these("tyrian.merge_layers", "2,4,5"),
+            without(&[3, 4, 5]),
+        ),
+        ("a group that is passed through", vec![], group.clone(), without(&[3])),
+        ("a group that is not", vec![blend(4, "multiply"), blend(3, "difference")], group.clone(), without(&[3])),
+        (
+            "a masked group",
+            vec![ints("tyrian.add_mask", &[("layer", 4)]), on_mask(4, SOFT_BLUE, &points(9, 100.0)), move_by(4, 9, 4)],
+            group.clone(),
+            without(&[3]),
+        ),
+        ("a hidden group", vec![hide(4)], group, without(&[3])),
+        (
+            "clipped to a layer that mixes",
+            vec![clip(5), blend(5, "color-dodge"), blend(4, "luminosity")],
+            down(5),
+            vec![(4, 0), (2, 0), (1, 0)],
+        ),
+        ("two that are clipped", vec![red_fill, clip(5), clip(6)], down(6), vec![(5, 0), (4, 0), (3, 1), (2, 0), (1, 0)]),
+        ("all", vec![], cmd("tyrian.flatten", &[]), vec![(1, 0)]),
+        ("all that shows", vec![hide(1), hide(3), blend(2, "multiply"), blend(5, "overlay")], cmd("tyrian.flatten", &[]), vec![(2, 0)]),
+        ("on a smaller canvas", vec![crop(40, 50, 180, 90)], cmd("tyrian.flatten", &[]), vec![(1, 0)]),
+        ("with a hidden one between", vec![hide(4)], these("tyrian.merge_layers", "5, 2"), vec![(4, 0), (3, 1), (2, 0), (1, 0)]),
+    ];
+    for (what, edits, merge, left) in cases {
+        let (mut s, _) = shell();
+        open(&mut s, &file);
+        stacked(&mut s);
+        for inv in edits {
+            // "Clipped to" needs a base with pixels of its own.
+            if inv.id == "tyrian.set_layer_clip" && layers(&s).entry(4).unwrap().blend_name() == "pass-through" {
+                s.run(&blend(4, "normal")).unwrap();
+            }
+            s.run(&inv).unwrap_or_else(|e| panic!("{what}: {inv:?}: {e}"));
+        }
+        merges(&mut s, what, &merge, &left);
+    }
+}
+
+#[test]
+fn merged_layers_take_paint_and_every_other_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let recipe = d.path().join("merged.recipe.hcl");
+    let (mut s, _) = shell();
+    open(&mut s, &file);
+    stacked(&mut s);
+    merges(&mut s, "first", &these("tyrian.merge_layers", "2,4"), &[(5, 0), (2, 0), (1, 0)]);
+    for inv in [
+        stroke(2, RED, &points(9, 200.0)),
+        ints("tyrian.duplicate_layer", &[("layer", 2)]),
+        move_by(6, 20, -10),
+        stroke(6, SOFT_BLUE, &points(9, 40.0)),
+    ] {
+        let before = shown(&s);
+        s.run(&inv).unwrap();
+        assert!(shown(&s) != before, "{inv:?}");
+    }
+    merges(&mut s, "second", &these("tyrian.merge_layers", "2,6,5"), &[(2, 0), (1, 0)]);
+    run(&mut s, "history.export_recipe", &[("path", text(recipe.to_str().unwrap()))]);
+    let (mut again, _) = shell();
+    open(&mut again, &file);
+    run(&mut again, "recipe.apply", &[("path", text(recipe.to_str().unwrap()))]);
+    assert_eq!(layers(&again), layers(&s));
+    assert!(shown(&again) == shown(&s), "the same edits from the start");
+}
+
+#[test]
+fn a_merge_that_would_change_the_picture_says_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let these = |ids| these("tyrian.merge_layers", ids);
+    let down = |id| ints("tyrian.merge_down", &[("layer", id)]);
+    refused(&mut s, &down(1), "layer 1 (`Background`) has nothing below it");
+    refused(&mut s, &cmd("tyrian.flatten", &[]), "only one layer");
+    stacked(&mut s);
+    refused(&mut s, &these("2"), "at least two");
+    refused(&mut s, &these("4,3"), "at least two");
+    refused(&mut s, &these("2,x"), "`x` is not a layer's id");
+    refused(&mut s, &these("2,9"), "no layer 9");
+    refused(&mut s, &these("3,2"), "not in the same group");
+    refused(&mut s, &these("2,5"), "group 4 (`Group 4`) is between them");
+    refused(&mut s, &ints("tyrian.merge_group", &[("group", 2)]), "layer 2 (`Layer 2`) is not a group");
+    s.run(&blend(5, "multiply")).unwrap();
+    refused(&mut s, &down(5), "layer 5 (`Layer 5`) is set to multiply and mixes with what is below");
+    s.run(&blend(3, "screen")).unwrap();
+    refused(&mut s, &ints("tyrian.merge_group", &[("group", 4)]), "layer 3 (`Layer 3`) is set to screen");
+}
+
+/// Runs what is refused, and checks that it says why and changes nothing.
+fn refused(s: &mut Suite, inv: &Invocation, why: &str) {
+    let (before, edits) = (layers(s), s.history().0.len());
+    let said = s.run(inv).unwrap_err().to_string();
+    assert!(said.contains(why), "{inv:?}: {said}");
+    assert!(layers(s) == before && s.history().0.len() == edits, "{inv:?}");
+}
+
+#[test]
+fn a_locked_layer_does_not_change() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    stacked(&mut s);
+    let lock = |id, on| flag("tyrian.set_layer_locked", id, "locked", on);
+    let before = shown(&s);
+    s.run(&lock(3, true)).unwrap();
+    let why = "layer 3 (`Layer 3`) is locked";
+    let at_three = [
+        stroke(3, RED, &points(4, 100.0)),
+        on_mask(3, RED, &points(4, 100.0)),
+        opacity(3, 0.5),
+        blend(3, "multiply"),
+        ints("tyrian.invert_mask", &[("layer", 3)]),
+        ints("tyrian.remove_mask", &[("layer", 3)]),
+        move_by(3, 1, 1),
+        ints("tyrian.remove_layer", &[("layer", 3)]),
+        flag("tyrian.set_transparency_locked", 3, "locked", true),
+    ];
+    for inv in &at_three {
+        refused(&mut s, inv, why);
+    }
+    // Nor with the group it is in, or along with others.
+    for inv in [
+        ints("tyrian.remove_layer", &[("layer", 4)]),
+        move_by(4, 1, 1),
+        ints("tyrian.merge_group", &[("group", 4)]),
+        these("tyrian.remove_layers", "2,4"),
+        these("tyrian.merge_layers", "2,4"),
+        cmd("tyrian.flatten", &[]),
+    ] {
+        refused(&mut s, &inv, why);
+    }
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(3))]);
+    let live = s.begin_stroke(points(1, 100.0)[0], 1).err().unwrap().to_string();
+    assert!(live.contains(why), "{live}");
+    // A copy is not locked. Hiding still works, and unlocking.
+    run(&mut s, "tyrian.duplicate_layer", &[("layer", Value::Int(3))]);
+    assert!(!layers(&s).entry(6).unwrap().locked);
+    run(&mut s, "history.undo", &[]);
+    s.run(&flag("tyrian.set_layer_visible", 3, "visible", false)).unwrap();
+    run(&mut s, "history.undo", &[]);
+    assert!(shown(&s) == before);
+    s.run(&lock(3, false)).unwrap();
+    // A locked group protects what is in it.
+    s.run(&lock(4, true)).unwrap();
+    for inv in at_three.iter().chain([
+        &on_layer("tyrian.move_layer", 3, &[("group", Value::Int(0))]),
+        &on_layer("tyrian.move_layer", 2, &[("group", Value::Int(4))]),
+    ]) {
+        refused(&mut s, inv, "group 4 (`Group 4`) is locked");
+    }
+    s.run(&lock(4, false)).unwrap();
+    s.run(&at_three[2]).unwrap();
+}
+
+#[test]
+fn paint_stays_on_what_is_there_when_transparency_is_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let green = "size=80 hardness=0.5 color=0,1,0";
+    let paint = |s: &mut Suite| {
+        open(s, &file);
+        run(s, "tyrian.add_layer", &[]);
+        s.run(&stroke(2, SOFT_BLUE, &points(9, 100.0))).unwrap();
+        // Only the layer shows, so its transparency can be read.
+        s.run(&flag("tyrian.set_layer_visible", 1, "visible", false)).unwrap();
+        s.run(&flag("tyrian.set_transparency_locked", 2, "locked", true)).unwrap();
+    };
+    let (mut s, _) = shell();
+    paint(&mut s);
+    let before = shown(&s);
+    s.run(&stroke(2, green, &points(9, 130.0))).unwrap();
+    let after = shown(&s);
+    let alphas = |p: &[[u8; 4]]| p.iter().map(|p| p[3]).collect::<Vec<_>>();
+    assert_eq!(alphas(&before), alphas(&after));
+    assert!(before.iter().zip(&after).filter(|(a, b)| b[1] > a[1].saturating_add(100)).count() > 1000, "it is painted on");
+    for (mode, name) in [("erase", "erase"), ("behind", "behind")] {
+        let inv = stroke(2, &format!("size=20 mode={mode}"), &points(4, 100.0));
+        refused(&mut s, &inv, "the transparency of layer 2 (`Layer 2`) is locked: unlock it to erase or to paint behind");
+        run(&mut s, "brush.use", &[("brush", text(format!("size=20 mode={name}")))]);
+        let jobs = s.begin_stroke(points(1, 100.0)[0], 1).unwrap();
+        let e = finish(&mut s, jobs).unwrap_err();
+        assert!(e.contains("the transparency of layer 2 (`Layer 2`) is locked"), "{e}");
+    }
+
+    // The same with the pen, and it stays the same when it is unlocked, as well as from a recipe.
+    let (mut live, _) = shell();
+    paint(&mut live);
+    run(&mut live, "brush.use", &[("brush", text(green))]);
+    let at = points(9, 130.0);
+    let seed = match s.history().0.last().unwrap().invocation.args.get("seed") {
+        Some(Value::Int(n)) => *n,
+        _ => 0,
+    };
+    let jobs = live.begin_stroke(at[0], seed as u64).unwrap();
+    finish(&mut live, jobs).unwrap();
+    let jobs = live.add_to_stroke(&at[1..]);
+    finish(&mut live, jobs).unwrap();
+    assert_eq!(alphas(&shown(&live)), alphas(&before), "while it is drawn");
+    let (r, jobs) = live.end_stroke().unwrap();
+    r.unwrap();
+    finish(&mut live, jobs).unwrap();
+    assert!(shown(&live) == after);
+    for s in [&mut s, &mut live] {
+        s.run(&flag("tyrian.set_transparency_locked", 2, "locked", false)).unwrap();
+        assert!(shown(s) == after);
+    }
+    let recipe = d.path().join("locked.recipe.hcl");
+    run(&mut live, "history.export_recipe", &[("path", text(recipe.to_str().unwrap()))]);
+    let (mut again, _) = shell();
+    open(&mut again, &file);
+    run(&mut again, "recipe.apply", &[("path", text(recipe.to_str().unwrap()))]);
+    assert!(shown(&again) == after);
+    // The mask is not the layer's transparency, and what has no pixels has none.
+    s.run(&flag("tyrian.set_transparency_locked", 2, "locked", true)).unwrap();
+    s.run(&ints("tyrian.add_mask", &[("layer", 2)])).unwrap();
+    s.run(&on_mask(2, "size=60 mode=erase", &points(9, 100.0))).unwrap();
+    assert!(shown(&s) != after);
+    run(&mut s, "tyrian.add_group", &[]);
+    refused(&mut s, &flag("tyrian.set_transparency_locked", 3, "locked", true), "group 3 (`Group 3`) has no pixels of its own");
+}
+
+fn selected(s: &Suite) -> Vec<u64> {
+    layers(s).selection().iter().map(|e| e.layer.id.0).collect()
+}
+
+#[test]
+fn several_layers_are_selected_and_changed_in_one_step() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    stacked(&mut s);
+    let pick = |s: &mut Suite, id: i64, how: &str| drop(s.run(&on_layer("tyrian.select_layer", id, &[("how", text(how))])).unwrap());
+    pick(&mut s, 2, "only");
+    pick(&mut s, 5, "through");
+    assert_eq!(selected(&s), [5, 4, 3, 2]);
+    pick(&mut s, 3, "also");
+    assert_eq!(selected(&s), [5, 4, 2]);
+    assert_eq!(panel(&s, false).0.iter().filter(|r| r.selected).map(|r| r.id).collect::<Vec<_>>(), [5, 4, 2]);
+    assert_eq!(offered(&s, "tyrian.remove_layers", "layers").1, Some(text("5,4,2")));
+    assert!(s.begin_stroke(points(1, 100.0)[0], 1).is_err(), "which one it would go on is not clear");
+
+    // Each is one step, shows what the same shows when it is done to one after the other, and undoes.
+    let before = (rows(&s), shown(&s));
+    let place = |id, above: i64, group: i64| these(id, "2,5").arg("above", Value::Int(above)).arg("group", Value::Int(group));
+    let to = |layer, above: i64, group: i64| ints("tyrian.move_layer", &[("layer", layer), ("above", above), ("group", group)]);
+    let hide = |layer| flag("tyrian.set_layer_visible", layer, "visible", false);
+    let remove = |layer| ints("tyrian.remove_layer", &[("layer", layer)]);
+    for (inv, want, singles) in [
+        (these("tyrian.remove_layers", "2,4,5"), vec![(1, 0)], vec![remove(2), remove(4), remove(5)]),
+        (
+            these("tyrian.group_layers", "2,5").arg("name", text("Both")),
+            vec![(6, 0), (5, 1), (2, 1), (4, 0), (3, 1), (1, 0)],
+            vec![to(2, 4, 0)],
+        ),
+        (place("tyrian.move_layers", 0, 0), vec![(4, 0), (3, 1), (1, 0), (5, 0), (2, 0)], vec![to(5, 0, 0), to(2, 0, 0)]),
+        (place("tyrian.move_layers", 3, 4), vec![(4, 0), (5, 1), (2, 1), (3, 1), (1, 0)], vec![to(2, 3, 4), to(5, 2, 4)]),
+        (these("tyrian.set_layers_visible", "2,3,5").arg("visible", Value::Bool(false)), before.0.clone(), vec![hide(2), hide(3), hide(5)]),
+        (
+            these("tyrian.move_layers_by", "2,4").arg("x", Value::Int(30)).arg("y", Value::Int(-12)),
+            before.0.clone(),
+            vec![move_by(2, 30, -12), move_by(4, 30, -12)],
+        ),
+    ] {
+        let edits = s.history().0.len();
+        s.run(&inv).unwrap_or_else(|e| panic!("{inv:?}: {e}"));
+        assert_eq!((rows(&s), s.history().0.len()), (want, edits + 1), "{inv:?}");
+        let after = shown(&s);
+        assert!(after != before.1, "{inv:?}");
+        run(&mut s, "history.undo", &[]);
+        assert!((rows(&s), shown(&s)) == before, "{inv:?} undone");
+        run(&mut s, "history.redo", &[]);
+        assert!(shown(&s) == after);
+        run(&mut s, "history.undo", &[]);
+        singles.iter().for_each(|one| drop(s.run(one).unwrap()));
+        alike(&format!("{inv:?}"), &shown(&s), &after, 1.0);
+        singles.iter().for_each(|_| drop(run(&mut s, "history.undo", &[])));
+    }
+    refused(&mut s, &these("tyrian.remove_layers", "2,8"), "no layer 8");
+    refused(&mut s, &place("tyrian.move_layers", 0, 2), "layer 2 (`Layer 2`) is not a group");
+    refused(&mut s, &these("tyrian.move_layers", "3,4").arg("group", Value::Int(4)), "group 4 cannot go inside itself");
+    let e = s.run(&on_layer("tyrian.select_layer", 1, &[("how", text("all"))])).unwrap_err().to_string();
+    assert!(e.contains("there are only, also and through"), "{e}");
+}
+
+#[test]
+fn the_panel_works_on_all_that_is_selected() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    stacked(&mut s);
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(2))]);
+    for id in [4, 5] {
+        run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(id)), ("how", text("also"))]);
+    }
+    let (rows, all) = panel(&s, false);
+    let on_all = |id: &str| these(id, "5,4,2");
+    for want in [on_all("tyrian.remove_layers"), on_all("tyrian.group_layers"), on_all("tyrian.merge_layers")] {
+        assert!(all.contains(&want), "{want:?} in {all:?}");
+    }
+    for r in &rows {
+        let together = [2, 4, 5].contains(&r.id);
+        assert_eq!(r.moves.as_ref().unwrap().id == "tyrian.move_layers", together);
+        assert_eq!(r.visible.as_ref().unwrap().run.id == "tyrian.set_layers_visible", together);
+    }
+    for inv in all {
+        let (edits, before) = (s.history().0.len(), shown(&s));
+        s.run(&inv).unwrap_or_else(|e| panic!("{inv:?}: {e}"));
+        if s.history().0.len() > edits {
+            run(&mut s, "history.undo", &[]);
+        }
+        assert!(shown(&s) == before);
+        for (id, how) in [(2, "only"), (4, "also"), (5, "also")] {
+            run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(id)), ("how", text(how))]);
+        }
+    }
 }

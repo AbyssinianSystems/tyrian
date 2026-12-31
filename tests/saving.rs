@@ -328,3 +328,79 @@ fn time_to_open_thousands_of_strokes() {
     println!("painted again from the strokes in {:.0} ms, {} strokes painted", ms(now), t.painted());
     assert!(t.shown() == shown);
 }
+
+#[test]
+fn merged_copied_and_locked_layers_are_kept() {
+    let d = tempfile::tempdir().unwrap();
+    grey(&d.path().join("in.png"), |x, y| x > y);
+    let mut t = Test::new(d.path());
+    let int = Value::Int;
+    t.path("file.open", &d.path().join("in.png"));
+    t.run("tyrian.resize_image", &[("width", int(260)), ("height", int(260))]);
+    let mut states = vec![];
+    let mut step = |t: &mut Test, f: &dyn Fn(&mut Test)| {
+        if states.is_empty() {
+            states.push(t.shown());
+        }
+        f(t);
+        states.push(t.shown());
+    };
+    step(&mut t, &|t| drop(t.run("tyrian.add_layer", &[])));
+    step(&mut t, &|t| t.stroke(2, -1, "size=60 color=1,0,0 opacity=0.6", &line(9, 80.0)));
+    step(&mut t, &|t| drop(t.run("tyrian.add_mask", &[("layer", int(2))])));
+    step(&mut t, &|t| t.stroke(2, 0, "size=20 color=0,0,0", &line(9, 90.0)));
+    step(&mut t, &|t| drop(t.run("tyrian.duplicate_layer", &[("layer", int(2))])));
+    step(&mut t, &|t| {
+        drop(t.run(
+            "tyrian.rotate_layer",
+            &[("layer", int(3)), ("degrees", Value::Float(30.0)), ("x", Value::Float(130.0)), ("y", Value::Float(130.0))],
+        ))
+    });
+    step(&mut t, &|t| drop(t.run("tyrian.merge_down", &[("layer", int(3))])));
+    step(&mut t, &|t| t.stroke(2, -1, "size=30 color=0,0,1", &line(9, 120.0)));
+    step(&mut t, &|t| drop(t.run("tyrian.duplicate_layer", &[("layer", int(2))])));
+    step(&mut t, &|t| drop(t.run("tyrian.set_transparency_locked", &[("layer", int(4)), ("locked", Value::Bool(true))])));
+    step(&mut t, &|t| t.stroke(4, -1, "size=50 color=0,1,0", &line(9, 130.0)));
+    step(&mut t, &|t| drop(t.run("tyrian.group_layers", &[("layers", text("2,4"))])));
+    step(&mut t, &|t| drop(t.run("tyrian.merge_group", &[("group", int(5))])));
+    step(&mut t, &|t| drop(t.run("tyrian.set_layer_locked", &[("layer", int(5)), ("locked", Value::Bool(true))])));
+    let last = states.len() - 1;
+    let layers = |t: &Test| t.docs.state(t.s.active_doc().unwrap().id()).unwrap();
+    let want = layers(&t);
+    assert_eq!(want.entries().iter().map(|e| (e.layer.id.0, e.locked)).collect::<Vec<_>>(), [(1, false), (5, true)]);
+    // After a crash, and saved.
+    drop(t);
+    let mut t = Test::new(d.path());
+    t.run("doc.recover", &[]);
+    assert_eq!(layers(&t).entries(), want.entries());
+    assert!(t.shown() == states[last]);
+    t.path("file.save_as", &d.path().join("one"));
+    t.run("app.quit", &[]);
+    drop(t);
+    for _ in 0..2 {
+        let mut t = Test::new(d.path());
+        t.path("file.open", &d.path().join("one.tyr"));
+        assert_eq!(t.painted(), 0, "nothing is painted or merged again");
+        assert_eq!(layers(&t).entries(), want.entries());
+        assert!(t.shown() == states[last]);
+        // What is painted on after opening has the merged pixels under it.
+        t.run("tyrian.set_layer_locked", &[("layer", int(5)), ("locked", Value::Bool(false))]);
+        t.stroke(5, -1, "size=10", &line(4, 200.0));
+        assert!(t.shown() != states[last]);
+        t.run("history.undo", &[]);
+        t.run("history.undo", &[]);
+        t.run("history.redo", &[]);
+        assert!(t.shown() == states[last]);
+        t.run("history.undo", &[]);
+        for n in (0..last).rev() {
+            assert!(t.shown() == states[n + 1], "undo to {}", n + 1);
+            t.run("history.undo", &[]);
+        }
+        assert!(t.shown() == states[0]);
+        for (n, state) in states.iter().enumerate().skip(1) {
+            t.run("history.redo", &[]);
+            assert!(t.shown() == *state, "redo to {n}");
+        }
+        t.run("app.quit", &[]);
+    }
+}

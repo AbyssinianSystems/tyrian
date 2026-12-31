@@ -12,9 +12,10 @@
 
 use crate::export::{Plan, Source};
 use crate::kept;
-use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
+use crate::layers::{Layers, is_mask_inverted};
+use crate::merging::Merged;
 use crate::moving::transform_of;
-use crate::painting::{Moments, Painted, Pictures, Place, Strokes, changes, for_mask};
+use crate::painting::{Moments, Origin, Painted, Pictures, Place, Strokes, changes, for_mask, keeping_alpha};
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_app::{
     Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ExportTo, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
@@ -247,7 +248,7 @@ impl RasterEngine {
             hand.bring_strokes(held, place, strokes)?;
         }
         if let Some(live) = live
-            && let Err(e) = hand.follow(held, live)
+            && let Err(e) = hand.follow(held, want, live)
         {
             // Otherwise it starts again with the next request.
             if !e.lost {
@@ -327,7 +328,7 @@ impl Held {
 
     /// Whether `doc` has the strokes of every layer, besides one that is open.
     fn has_painted(&self, want: &Layers) -> bool {
-        want.places().all(|(place, strokes)| self.painted.get(&place).map_or(strokes.is_empty(), |s| s == strokes))
+        want.places().all(|(place, strokes)| self.painted.get(&place).map_or(*strokes == Strokes::default(), |s| s == strokes))
     }
 
     /// Notes what an edit changed. Until the engine has answered, anything can have.
@@ -442,21 +443,28 @@ impl Hand<'_> {
     }
 
     /// Gives a layer or a mask the tiles it has after `want`: from the nearest moment that is kept, or
-    /// from the opened image, and then by painting what is left.
+    /// from the opened image or the layers it was merged from, and then by painting what is left.
     fn bring_strokes(&mut self, held: &mut Held, place: Place, want: &Strokes) -> Result<(), String> {
         if held.painted.get(&place) == Some(want) {
             return Ok(());
         }
         // Not known until all of this has worked.
         let there = held.painted.remove(&place).filter(|s| want.starts_with(s)).map(|s| s.len());
-        let kept = held.moments.nearest(place, want);
+        let mut kept = held.moments.nearest(place, want).map(|(n, tiles)| (n, tiles.clone()));
+        if there.is_none()
+            && kept.is_none()
+            && let Origin::Merged(m) = want.from()
+        {
+            let tiles = self.merged(held, m)?;
+            held.moments.add(place, want.first(0), &LayerTiles::new(), tiles.clone());
+            kept = Some((0, tiles));
+        }
         let from = match (there, kept) {
-            (Some(there), kept) if kept.is_none_or(|(n, _)| n <= there) => there,
+            (Some(there), kept) if kept.as_ref().is_none_or(|(n, _)| *n <= there) => there,
             (_, kept) => {
-                let nothing = LayerTiles::new();
-                let first = if place == (BACKGROUND, Plane::Pixels) { &held.background } else { &nothing };
-                let (from, tiles) = kept.unwrap_or((0, first));
-                let edits = changes(&held.tiles(place), tiles);
+                let first = || if *want.from() == Origin::Image { held.background.clone() } else { LayerTiles::new() };
+                let (from, tiles) = kept.unwrap_or_else(|| (0, first()));
+                let edits = changes(&held.tiles(place), &tiles);
                 if !edits.is_empty() {
                     let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, edits));
                     held.settle(changed).map_err(failed)?;
@@ -516,20 +524,54 @@ impl Hand<'_> {
         let layer = held.doc().graph().layer(place.0).ok_or("a layer to paint on is gone")?.clone();
         let layer = Layer { parent: None, clip: false, ..layer };
         let spec = DocSpec { width, height, ..held.spec.clone() };
-        let doc = block(self.rt, self.client.create(spec.clone(), Graph { layers: vec![layer] })).map_err(failed)?;
-        let main = (held.doc.replace(doc), std::mem::replace(&mut held.spec, spec), std::mem::take(&mut held.stale));
-        let tiles = changes(&LayerTiles::new(), &before);
-        let written = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, tiles)).map(drop).map_err(failed);
-        let painted = written.and_then(|()| self.paint(held, place, want, run));
-        let after = held.tiles(place);
+        let after = self.aside(held, spec, Graph { layers: vec![layer] }, |hand, held| {
+            let tiles = changes(&LayerTiles::new(), &before);
+            block(hand.rt, hand.client.write_tiles(held.doc(), place.0, place.1, tiles)).map_err(failed)?;
+            hand.paint(held, place, want, run)?;
+            Ok(held.tiles(place))
+        })?;
+        let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, changes(&before, &after)));
+        held.settle(changed).map_err(failed)
+    }
+
+    /// Runs `f` with another document in place of `held`'s, and closes that one after.
+    fn aside<T>(
+        &mut self,
+        held: &mut Held,
+        spec: DocSpec,
+        graph: Graph,
+        f: impl FnOnce(&mut Self, &mut Held) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let doc = block(self.rt, self.client.create(spec.clone(), graph)).map_err(failed)?;
+        let main = (held.doc.replace(doc), std::mem::replace(&mut held.spec, spec));
+        let state = (std::mem::take(&mut held.stale), std::mem::take(&mut held.painted));
+        let done = f(self, held);
         let there = held.doc.take();
-        (held.doc, held.spec, held.stale) = main;
+        ((held.doc, held.spec), (held.stale, held.painted)) = (main, state);
         if let Some(doc) = there {
             self.close(doc);
         }
-        painted?;
-        let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, changes(&before, &after)));
-        held.settle(changed).map_err(failed)
+        done
+    }
+
+    /// The pixels of a merged layer: what the layers it was made from show without anything else.
+    fn merged(&mut self, held: &mut Held, m: &Merged) -> Result<LayerTiles, String> {
+        let (width, height) = m.canvas_or(held.file);
+        let spec = DocSpec { width, height, ..held.spec.clone() };
+        let graph = in_document_colours(m.graph(), &spec.color_space);
+        self.aside(held, spec, graph, |hand, held| {
+            for (place, strokes) in m.places() {
+                hand.bring_strokes(held, place, strokes)?;
+            }
+            let mut out = LayerTiles::new();
+            let all: Vec<_> = tiles_under((width, height), 0, &[[0, 0, width, height]]).into_iter().collect();
+            for wave in all.chunks(WAVE) {
+                let rendered = block(hand.rt, hand.client.render(held.doc(), 0, wave)).map_err(failed)?;
+                let there = rendered.into_iter().filter(|(_, px)| px.iter().any(|b| *b != 0));
+                out.extend(there.map(|((x, y), px)| ((x as i32, y as i32), px)));
+            }
+            Ok(out)
+        })
     }
 
     /// Gives the adapter the document on a canvas of another size, which to the port is another document. No
@@ -570,12 +612,16 @@ impl Hand<'_> {
     }
 
     /// Goes on with the stroke under the pointer.
-    fn follow(&mut self, held: &mut Held, live: &LiveStroke) -> Result<(), Refused> {
+    fn follow(&mut self, held: &mut Held, want: &Layers, live: &LiveStroke) -> Result<(), Refused> {
         if held.open.is_none() {
             let layer = LayerId(live.target.layer);
             let place = (layer, live.target.mask.map_or(Plane::Pixels, Plane::Mask));
             let inverted = place.1 != Plane::Pixels && held.doc().graph().layer(layer).is_some_and(is_mask_inverted);
-            let setup = if inverted { Arc::new(for_mask(Setup::clone(&live.setup), true)) } else { live.setup.clone() };
+            let setup = match want.entry(live.target.layer) {
+                _ if inverted => Arc::new(for_mask(Setup::clone(&live.setup), true)),
+                Some(e) if place.1 == Plane::Pixels && e.alpha_locked => Arc::new(keeping_alpha(Setup::clone(&live.setup), e)?),
+                _ => live.setup.clone(),
+            };
             self.begin(held, place, &setup)?;
             held.open = Some(Open { id: live.id, place, setup, sent: 0 });
         }

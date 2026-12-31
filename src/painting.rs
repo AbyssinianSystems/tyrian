@@ -6,6 +6,7 @@
 
 use crate::Tyrian;
 use crate::layers::{Entry, Layers, MASK};
+use crate::merging::Merged;
 use crate::moving::transform_of;
 use abyss_hadal_app::{Images, Painter};
 use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
@@ -24,7 +25,31 @@ pub(crate) type Place = (LayerId, Plane);
 /// the shell does both for every engine request. The colours of their brushes are sRGB whatever the
 /// document's are.
 #[derive(Clone, Default)]
-pub struct Strokes(Arc<Vec<Arc<Painted>>>);
+pub struct Strokes {
+    from: Origin,
+    list: Arc<Vec<Arc<Painted>>>,
+}
+
+/// What a layer or a mask is before the first stroke. Two layers with the same origin and the same strokes
+/// have the same pixels.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Origin {
+    #[default]
+    Nothing,
+    /// The image the document was opened from.
+    Image,
+    Merged(Arc<Merged>),
+}
+
+impl PartialEq for Origin {
+    fn eq(&self, o: &Origin) -> bool {
+        match (self, o) {
+            (Origin::Nothing, Origin::Nothing) | (Origin::Image, Origin::Image) => true,
+            (Origin::Merged(a), Origin::Merged(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Painted {
@@ -49,12 +74,34 @@ fn same(a: &Arc<Painted>, b: &Arc<Painted>) -> bool {
 }
 
 impl Strokes {
+    /// On the opened image.
+    pub(crate) fn on_image() -> Strokes {
+        Strokes { from: Origin::Image, ..Strokes::default() }
+    }
+
+    pub(crate) fn merged(from: Merged) -> Strokes {
+        Strokes { from: Origin::Merged(Arc::new(from)), ..Strokes::default() }
+    }
+
+    pub(crate) fn from(&self) -> &Origin {
+        &self.from
+    }
+
+    pub(crate) fn is_merged(&self) -> bool {
+        matches!(self.from, Origin::Merged(_))
+    }
+
+    /// Whether its pixels had to be made: by strokes, or by merging.
+    pub(crate) fn is_made(&self) -> bool {
+        !self.is_empty() || self.is_merged()
+    }
+
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.list.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Stroke> {
@@ -62,20 +109,22 @@ impl Strokes {
     }
 
     pub(crate) fn painted(&self) -> impl Iterator<Item = &Painted> {
-        self.0.iter().map(|p| &**p)
+        self.list.iter().map(|p| &**p)
     }
 
     pub(crate) fn push(&mut self, stroke: Stroke, at: [i32; 2], canvas: Option<[u32; 2]>) {
-        Arc::make_mut(&mut self.0).push(Arc::new(Painted { stroke, at, canvas }));
+        Arc::make_mut(&mut self.list).push(Arc::new(Painted { stroke, at, canvas }));
     }
 
     pub(crate) fn first(&self, n: usize) -> Strokes {
-        if n == self.len() { self.clone() } else { Strokes(Arc::new(self.0[..n].to_vec())) }
+        if n == self.len() { self.clone() } else { Strokes { from: self.from.clone(), list: Arc::new(self.list[..n].to_vec()) } }
     }
 
     pub(crate) fn starts_with(&self, o: &Strokes) -> bool {
         // From the end, where two that differ most likely do.
-        Arc::ptr_eq(&self.0, &o.0) || (o.len() <= self.len() && self.0[..o.len()].iter().zip(&*o.0).rev().all(|(a, b)| same(a, b)))
+        let strokes = Arc::ptr_eq(&self.list, &o.list)
+            || (o.len() <= self.len() && self.list[..o.len()].iter().zip(&*o.list).rev().all(|(a, b)| same(a, b)));
+        strokes && self.from == o.from
     }
 }
 
@@ -108,6 +157,20 @@ pub(crate) fn for_mask(mut setup: Setup, inverted: bool) -> Setup {
     setup
 }
 
+/// How a layer whose transparency is locked takes a stroke, or why it cannot.
+pub(crate) fn keeping_alpha(mut setup: Setup, e: &Entry) -> Result<Setup, String> {
+    if e.alpha_locked {
+        setup.brush.mode = match setup.brush.mode {
+            Mode::Paint | Mode::Inside => Mode::Inside,
+            Mode::Erase | Mode::Behind => {
+                let what = "unlock it to erase or to paint behind";
+                return Err(format!("the transparency of {} is locked: {what}", e.called()));
+            }
+        };
+    }
+    Ok(setup)
+}
+
 /// Whether strokes go on this layer's pixels, or why not.
 fn paintable(e: &Entry) -> Result<(), String> {
     let what = match e.layer.content {
@@ -137,6 +200,10 @@ impl Painter<Layers> for Tyrian {
     /// The selected layer, or its mask.
     fn target(&self, layers: &Layers) -> Result<Target, String> {
         let entry = layers.selected().ok_or("there is no layer to paint on")?;
+        if layers.selection().len() > 1 {
+            return Err("several layers are selected: pick one to paint on".into());
+        }
+        layers.check_free(entry)?;
         let on_mask = layers.is_on_mask();
         if !on_mask {
             paintable(entry)?;
@@ -160,9 +227,12 @@ impl Painter<Layers> for Tyrian {
         let canvas = layers.canvas();
         let entry = layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?;
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
+        layers.check_free(entry)?;
         let Some(mask) = target.mask else {
             paintable(entry)?;
             let at = place(entry, Plane::Pixels)?;
+            let Stroke { setup, points } = stroke;
+            let stroke = Stroke { setup: keeping_alpha(setup, entry)?, points };
             return layers.set(id, |e| e.strokes.push(stroke, at, canvas));
         };
         if !entry.has_mask() || Plane::Mask(mask) != MASK {
@@ -170,6 +240,9 @@ impl Painter<Layers> for Tyrian {
         }
         if stroke.setup.brush.mode == Mode::Behind {
             return Err("a mask has nothing behind it: paint or erase on it".into());
+        }
+        if stroke.setup.brush.mode == Mode::Inside {
+            return Err("a mask has no transparency to keep: paint or erase on it".into());
         }
         let at = place(entry, MASK)?;
         let Stroke { setup, points } = stroke;
@@ -228,9 +301,10 @@ fn read_grey(images: &dyn Images, path: &Path) -> Result<BrushImage, String> {
     Ok(BrushImage { width, height, px: px.into() })
 }
 
-/// The tiles of a layer or a mask right after its first so many strokes. They share what did not change.
+/// The tiles of a layer or a mask right after its first so many strokes. They share what did not change. A copy
+/// of a layer has the same ones, so only the kind of plane counts.
 struct Moment {
-    place: Place,
+    plane: Plane,
     strokes: Strokes,
     tiles: LayerTiles,
     /// What it holds that the moment before it did not.
@@ -242,7 +316,7 @@ struct Moment {
 pub(crate) struct Moments {
     /// Those a saved document came with. They stay, whatever their size: the strokes before them were never
     /// painted here.
-    opened: Vec<(Place, Strokes, LayerTiles)>,
+    opened: Vec<(Plane, Strokes, LayerTiles)>,
     kept: VecDeque<Moment>,
     bytes: usize,
 }
@@ -252,17 +326,17 @@ const MAX_MOMENTS: usize = 512 << 20;
 
 impl Moments {
     pub(crate) fn open(&mut self, opened: Vec<(Place, Strokes, LayerTiles)>) {
-        self.opened = opened;
+        self.opened = opened.into_iter().map(|((_, plane), strokes, tiles)| (plane, strokes, tiles)).collect();
     }
 
-    fn all(&self) -> impl Iterator<Item = (Place, &Strokes, &LayerTiles)> {
-        let opened = self.opened.iter().map(|(place, strokes, tiles)| (*place, strokes, tiles));
-        opened.chain(self.kept.iter().map(|m| (m.place, &m.strokes, &m.tiles)))
+    fn all(&self) -> impl Iterator<Item = (Plane, &Strokes, &LayerTiles)> {
+        let opened = self.opened.iter().map(|(plane, strokes, tiles)| (*plane, strokes, tiles));
+        opened.chain(self.kept.iter().map(|m| (m.plane, &m.strokes, &m.tiles)))
     }
 
     /// The moments on the way to `strokes` that have fewer of them, latest first: how many, and the tiles.
     pub(crate) fn before(&self, place: Place, strokes: &Strokes) -> Vec<(usize, &LayerTiles)> {
-        let earlier = self.all().filter(|(p, s, _)| *p == place && !s.is_empty() && s.len() < strokes.len() && strokes.starts_with(s));
+        let earlier = self.all().filter(|(p, s, _)| *p == place.1 && s.is_made() && s.len() < strokes.len() && strokes.starts_with(s));
         let mut out: Vec<_> = earlier.map(|(_, s, tiles)| (s.len(), tiles)).collect();
         out.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
         out
@@ -270,7 +344,7 @@ impl Moments {
 
     pub(crate) fn add(&mut self, place: Place, strokes: Strokes, before: &LayerTiles, tiles: LayerTiles) {
         let bytes = changes(before, &tiles).iter().filter_map(|(_, t)| t.as_ref()).map(|t| t.len()).sum();
-        self.kept.push_back(Moment { place, strokes, tiles, bytes });
+        self.kept.push_back(Moment { plane: place.1, strokes, tiles, bytes });
         self.bytes += bytes;
         while self.bytes > MAX_MOMENTS && self.kept.len() > 1 {
             self.bytes -= self.kept.pop_front().map_or(0, |m| m.bytes);
@@ -279,7 +353,7 @@ impl Moments {
 
     /// The latest moment on the way to `strokes`: how many of them it has, and its tiles.
     pub(crate) fn nearest(&self, place: Place, strokes: &Strokes) -> Option<(usize, &LayerTiles)> {
-        let on_the_way = self.all().filter(|(p, s, _)| *p == place && strokes.starts_with(s));
+        let on_the_way = self.all().filter(|(p, s, _)| *p == place.1 && strokes.starts_with(s));
         on_the_way.max_by_key(|(_, s, _)| s.len()).map(|(_, s, tiles)| (s.len(), tiles))
     }
 }
@@ -334,7 +408,7 @@ mod tests {
         assert_eq!(len(&m, layer, &[1, 2]), Some(2));
         assert_eq!(len(&m, layer, &[1, 2, 3, 4]), Some(3));
         assert_eq!(len(&m, layer, &[1, 2, 5]), Some(2), "another stroke after an undo");
-        assert_eq!(len(&m, (LayerId(2), Plane::Pixels), &[1, 2]), None);
+        assert_eq!(len(&m, (LayerId(2), Plane::Pixels), &[1, 2]), Some(2), "a copy of the layer");
         assert_eq!(len(&m, (LayerId(1), MASK), &[1, 2]), None);
         m.add(layer, strokes(&[7]), &none, tile(MAX_MOMENTS * 2));
         assert_eq!((m.kept.len(), len(&m, layer, &[7])), (1, Some(1)), "the last one stays, however large");
