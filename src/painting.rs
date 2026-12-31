@@ -6,8 +6,7 @@
 
 use crate::Tyrian;
 use crate::layers::{Entry, Layers, MASK};
-use abyss_hadal_core::{DocState, Painter};
-use abyss_hadal_port_image_host::ImageHost;
+use abyss_hadal_app::{Images, Painter};
 use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
 use brush_model::commands::Target;
 use brush_model::{Brush, MAX_IMAGE_EDGE, Mode, Setting, Setup, Stroke};
@@ -97,10 +96,9 @@ fn paintable(e: &Entry) -> Result<(), String> {
     Err(format!("layer {} (`{}`) {what}: paint on another layer", e.layer.id.0, e.name))
 }
 
-impl Painter for Tyrian {
+impl Painter<Layers> for Tyrian {
     /// The selected layer, or its mask.
-    fn target(&self, doc: &dyn DocState) -> Result<Target, String> {
-        let layers = doc.as_any().downcast_ref::<Layers>().ok_or("this is not a Tyrian document")?;
+    fn target(&self, layers: &Layers) -> Result<Target, String> {
         let entry = layers.selected().ok_or("there is no layer to paint on")?;
         let on_mask = layers.is_on_mask();
         if !on_mask {
@@ -120,8 +118,7 @@ impl Painter for Tyrian {
         Ok(Target { layer: entry.layer.id.0, mask: on_mask.then_some(0) })
     }
 
-    fn paint(&self, doc: &mut dyn DocState, target: Target, stroke: Stroke) -> Result<(), String> {
-        let layers = doc.as_any_mut().downcast_mut::<Layers>().ok_or("this is not a Tyrian document")?;
+    fn paint(&self, layers: &mut Layers, target: Target, stroke: Stroke) -> Result<(), String> {
         let entry = layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?;
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
         let Some(mask) = target.mask else {
@@ -146,7 +143,7 @@ impl Painter for Tyrian {
 pub(crate) struct Pictures(HashMap<String, (Option<SystemTime>, BrushImage)>);
 
 impl Pictures {
-    pub(crate) fn of(&mut self, brush: &Brush, images: &ImageHost) -> Result<[Option<BrushImage>; 3], String> {
+    pub(crate) fn of(&mut self, brush: &Brush, images: &dyn Images) -> Result<[Option<BrushImage>; 3], String> {
         let mut out = [const { None }; 3];
         for (to, name) in out.iter_mut().zip(brush.images()) {
             let Some(name) = name else { continue };
@@ -166,7 +163,7 @@ impl Pictures {
 }
 
 /// White paints and black does not, and neither does what is transparent.
-fn read_grey(images: &ImageHost, path: &Path) -> Result<BrushImage, String> {
+fn read_grey(images: &dyn Images, path: &Path) -> Result<BrushImage, String> {
     let data = images.read(path)?;
     let (width, height) = (data.info.width, data.info.height);
     if width.max(height) > MAX_IMAGE_EDGE {

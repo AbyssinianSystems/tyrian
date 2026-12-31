@@ -6,6 +6,7 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
+use abyss_hadal_app::link;
 use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Job, Shell, Thumbnail, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec, ImagePort};
 use abyss_hadal_port_image_host::ImageHost;
@@ -91,7 +92,7 @@ fn shell_with(config: Config) -> (Shell, Arc<Watch>) {
             Box::new(Watched(Adapter::new(false, fake_major), seen.clone())) as Box<dyn Handler<RasterPort>>
         }))
     }));
-    let (s, warning) = Shell::new(config, vec![Box::new(Tyrian::new(launch, images()))]);
+    let (s, warning) = Shell::new(config, vec![link(Tyrian::new(launch, images()))]);
     assert_eq!(warning, None);
     (s, watch)
 }
@@ -550,7 +551,7 @@ fn a_file_that_cannot_open_does_not_stay_open() {
     assert!(s.docs().is_empty());
 
     let off = Tyrian::new(EngineLaunch::Off("no adapter here".into()), images());
-    let (mut s, _) = Shell::new(Config::default(), vec![Box::new(off)]);
+    let (mut s, _) = Shell::new(Config::default(), vec![link(off)]);
     let e = s.run(&cmd("file.open", &[("path", text(picture(d.path()).to_str().unwrap()))])).unwrap_err().to_string();
     assert!(e.contains("no raster engine: no adapter here"), "{e}");
     assert!(s.docs().is_empty());

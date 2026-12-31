@@ -5,6 +5,7 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
+use abyss_hadal_app::link;
 use abyss_hadal_core::{Config, Invocation, Shell, Value};
 use abyss_hadal_port_image::ImagePort;
 use abyss_hadal_port_image_host::ImageHost;
@@ -53,7 +54,7 @@ impl Test {
         let image = || Launch::InProcess(Arc::new(|| Box::new(ImageEngine::new(false, None)) as Box<dyn Handler<ImagePort>>));
         let images = Arc::new(ImageHost::new(move || Ok(image())));
         let config = Config { documents_dir: Some(dir.join("state")), journal: true, ..Config::default() };
-        let (s, warning) = Shell::new(config, vec![Box::new(Tyrian::new(raster, images))]);
+        let (s, warning) = Shell::new(config, vec![link(Tyrian::new(raster, images))]);
         assert_eq!(warning, None);
         Test { s, painted }
     }
