@@ -5,9 +5,10 @@
 //! needs no selection. `tyrian.select_layer` picks the one a person works on, for the window.
 
 use crate::layers::{Entry, Layers};
+use crate::moving::Change;
 use abyss_hadal_app::{Args, Choice, Choices, CommandSpec, Commands, Images, Kind, NewFile, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
-use abyss_hadal_port_raster::{BlendMode, Content, MaskStep};
+use abyss_hadal_port_raster::{BlendMode, Content, MaskStep, Sampling};
 use design_tokens::Rgba;
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,10 +29,13 @@ const PLACES: &str = "tyrian.places";
 /// What `group` takes: outside every group, and the groups.
 const GROUPS: &str = "tyrian.groups";
 const BLEND_MODES: &str = "tyrian.blend_modes";
+const SAMPLINGS: &str = "tyrian.samplings";
+const DIRECTIONS: &str = "tyrian.directions";
 
 /// The values of the list named `source`.
 pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
     let fixed = |value, label: &str| Choice { value: Value::Int(value), label: label.into() };
+    let word = |value: &str, label: &str| Choice { value: Value::Text(value.into()), label: label.into() };
     let mut picked = None;
     let list = match source {
         LAYERS => {
@@ -45,6 +49,8 @@ pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
             let mode = |m: &str| Choice { value: Value::Text(m.into()), label: blend_label(m) };
             blend_modes(layers.entries().iter().any(Entry::is_group)).map(mode).collect()
         }
+        SAMPLINGS => vec![word("cubic", "Cubic: sharp"), word("linear", "Linear: soft"), word("nearest", "Nearest: hard pixels")],
+        DIRECTIONS => vec![word("horizontal", "Left and right"), word("vertical", "Top and bottom")],
         _ => vec![],
     };
     Choices { list, picked }
@@ -212,6 +218,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         has_layers,
         |l, a| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
     );
+    register_places(r);
     let mask = |id, title, help| edit(id, title, help).param(layer());
     r.register_when(
         mask("tyrian.add_mask", "Add layer mask", "Adds a mask to a layer or a group. Black paint on it hides, white shows again"),
@@ -246,6 +253,94 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         has_layers,
         |l, a| l.set_mask(a.int("layer"), |m| m.enabled = a.bool("enabled")),
     );
+}
+
+/// The commands that change where a layer is on the canvas.
+fn register_places(r: &mut Commands<Layers>) {
+    let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
+    let point = |name, help| ParamSpec::required(name, ParamKind::Float { min: None, max: None }, help);
+    let sampling = || {
+        let help = "How its pixels are made: cubic (sharp), linear (soft) or nearest (hard pixels). It counts for all changes so far";
+        ParamSpec::optional("sampling", ParamKind::Text, Value::Text("cubic".into()), help).choices(SAMPLINGS)
+    };
+    let around = |c: CommandSpec| {
+        c.param(point("x", "The point that stays in place: canvas pixels from the left"))
+            .param(point("y", "The point that stays in place: canvas pixels from the top"))
+            .param(sampling())
+    };
+    r.register_when(
+        edit("tyrian.move_layer_by", "Move layer on the canvas", "Moves a layer and its mask, or everything in a group")
+            .param(layer())
+            .param(whole("x", "Pixels to the right; negative for the left"))
+            .param(whole("y", "Pixels down; negative for up")),
+        has_layers,
+        |l, a| l.transform(a.int("layer"), Change::Move([a.int("x"), a.int("y")])),
+    );
+    let factor = |min| ParamKind::Float { min: Some(min), max: Some(1000.0) };
+    r.register_when(
+        around(
+            edit("tyrian.scale_layer", "Scale layer", "Makes a layer and its mask, or everything in a group, larger or smaller")
+                .param(layer())
+                .param(ParamSpec::required("width", factor(0.001), "Times its width: 0.5 for half, 2 for double"))
+                .param(ParamSpec::optional("height", factor(0.0), Value::Float(0.0), "Times its height; 0 for the same as `width`")),
+        ),
+        has_layers,
+        |l, a| {
+            let (width, height) = (a.float("width"), a.float("height"));
+            let height = match height {
+                0.0 => width,
+                h if h < 0.001 => return Err("the height is 0, or at least 0.001".into()),
+                h => h,
+            };
+            l.transform(a.int("layer"), Change::scale([width, height], [a.float("x"), a.float("y")], sampling_of(a)?))
+        },
+    );
+    r.register_when(
+        around(
+            edit("tyrian.rotate_layer", "Rotate layer", "Turns a layer and its mask, or everything in a group")
+                .param(layer())
+                .param(point("degrees", "Clockwise; negative for the other way")),
+        ),
+        has_layers,
+        |l, a| l.transform(a.int("layer"), Change::rotate(a.float("degrees"), [a.float("x"), a.float("y")], sampling_of(a)?)),
+    );
+    r.register_when(
+        edit("tyrian.flip_layer", "Flip layer", "Mirrors a layer and its mask, or everything in a group")
+            .param(layer())
+            .param(
+                ParamSpec::required("direction", ParamKind::Text, "What changes sides: horizontal (left and right) or vertical")
+                    .choices(DIRECTIONS),
+            )
+            .param(point("at", "Where the mirror is: canvas pixels from the left, or from the top for vertical")),
+        has_layers,
+        |l, a| {
+            let horizontal = match a.text("direction") {
+                "horizontal" => true,
+                "vertical" => false,
+                other => return Err(format!("no direction `{other}`; there are horizontal and vertical")),
+            };
+            l.transform(a.int("layer"), Change::flip(horizontal, a.float("at")))
+        },
+    );
+    r.register_when(
+        edit(
+            "tyrian.reset_layer",
+            "Reset layer size and rotation",
+            "Undoes all scaling, turning and flipping of a layer. It keeps its moves",
+        )
+        .param(layer()),
+        has_layers,
+        |l, a| l.transform(a.int("layer"), Change::Reset),
+    );
+}
+
+fn sampling_of(a: &Args) -> Result<Sampling, String> {
+    match a.text("sampling") {
+        "cubic" => Ok(Sampling::Cubic),
+        "linear" => Ok(Sampling::Linear),
+        "nearest" => Ok(Sampling::Nearest),
+        other => Err(format!("no sampling `{other}`; there are cubic, linear and nearest")),
+    }
 }
 
 fn set_blend(e: &mut Entry, wanted: &str) -> Result<(), String> {

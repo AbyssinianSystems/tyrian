@@ -184,8 +184,8 @@ fn compare_masked(s: &Shell, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u
         let (x, y) = (i as u32 % W, i as u32 / W);
         let (c, a) = unpremultiply(want.pixel(x, y).unwrap());
         let want = [c[0], c[1], c[2], a].map(|v| v * max);
-        // The colour of a pixel nobody sees is not checked.
-        let near = got.iter().zip(want).enumerate().all(|(c, (g, w))| (g - w).abs() <= 1.0 || (c < 3 && a == 0.0));
+        // The fainter a pixel is, the less its colour is known. With no alpha it has none.
+        let near = got.iter().zip(want).enumerate().all(|(c, (g, w))| (g - w).abs() <= if c < 3 { (0.1 / a).max(1.0) } else { 1.0 });
         assert!(near, "{what}: pixel {x},{y} is {got:?}, not {want:?}");
     }
 }
@@ -322,7 +322,12 @@ fn offered(s: &Shell, id: &str, param: &str) -> (Vec<(Value, String)>, Option<Va
     (choices.list.into_iter().map(|c| (c.value, c.label)).collect(), spec.default.clone().or(choices.picked))
 }
 
-const NEED_A_LAYER: [&str; 12] = [
+const NEED_A_LAYER: [&str; 17] = [
+    "tyrian.move_layer_by",
+    "tyrian.scale_layer",
+    "tyrian.rotate_layer",
+    "tyrian.flip_layer",
+    "tyrian.reset_layer",
     "tyrian.remove_layer",
     "tyrian.move_layer",
     "tyrian.select_layer",
@@ -1256,4 +1261,170 @@ fn a_warmed_up_engine_has_started_and_painted_before_the_first_canvas() {
     run(&mut s, "tyrian.new", &[("width", Value::Int(W.into())), ("height", Value::Int(H.into()))]);
     assert_eq!(watch.count("other"), 0, "the device is not started a second time");
     assert!(shown(&s).iter().all(|px| px[3] == 0), "nothing of the warm-up is on the canvas");
+}
+
+fn on_layer(id: &str, layer: i64, args: &[(&str, Value)]) -> Invocation {
+    args.iter().fold(cmd(id, &[("layer", Value::Int(layer))]), |i, (k, v)| i.arg(k, v.clone()))
+}
+
+fn move_by(layer: i64, x: i64, y: i64) -> Invocation {
+    on_layer("tyrian.move_layer_by", layer, &[("x", Value::Int(x)), ("y", Value::Int(y))])
+}
+
+/// Around the point 150, 135, with more arguments.
+fn around(id: &str, layer: i64, args: &[(&str, Value)]) -> Invocation {
+    on_layer(id, layer, args).arg("x", Value::Float(150.0)).arg("y", Value::Float(135.0))
+}
+
+#[test]
+fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let float = Value::Float;
+    let mut states = vec![(layers(&s).clone(), shown(&s))];
+    let edits = [
+        move_by(1, 40, -25),
+        around("tyrian.scale_layer", 1, &[("width", float(0.7))]),
+        around("tyrian.rotate_layer", 1, &[("degrees", float(30.0)), ("sampling", text("linear"))]),
+        on_layer("tyrian.flip_layer", 1, &[("direction", text("horizontal")), ("at", float(100.0))]),
+        around("tyrian.scale_layer", 1, &[("width", float(1.0)), ("height", float(1.8)), ("sampling", text("nearest"))]),
+        on_layer("tyrian.flip_layer", 1, &[("direction", text("vertical")), ("at", float(135.5))]),
+        // With everything in a group.
+        cmd("tyrian.add_group", &[("above", Value::Int(0))]),
+        cmd("tyrian.move_layer", &[("layer", Value::Int(1)), ("group", Value::Int(2))]),
+        cmd("tyrian.add_fill_layer", &[("color", text("#FF880080")), ("group", Value::Int(2))]),
+        move_by(2, -30, 10),
+        around("tyrian.rotate_layer", 2, &[("degrees", float(-90.0))]),
+        on_layer("tyrian.reset_layer", 2, &[]),
+    ];
+    for edit in edits {
+        s.run(&edit).unwrap_or_else(|e| panic!("{}: {e}", edit.id));
+        check(&s, &format!("{edit:?}"));
+        states.push((layers(&s).clone(), shown(&s)));
+    }
+    assert!(states.windows(2).filter(|w| w[0].1 == w[1].1).count() <= 2, "only grouping shows nothing");
+    // 40, -25 and then -30, 10.
+    let left = layers(&s).entry(1).unwrap().layer.offset(Plane::Pixels);
+    assert_eq!((left, layers(&s).entry(1).unwrap().is_transformed()), (Some([10, -15]), false));
+    for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
+        run(&mut s, "history.undo", &[]);
+        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+    }
+    for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
+        run(&mut s, "history.redo", &[]);
+        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n}");
+    }
+}
+
+#[test]
+fn a_mask_goes_where_its_layer_goes() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(1)), ("visible", Value::Bool(false))]);
+    // The colour of a fill layer is everywhere, so only its mask can move.
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0"))]);
+    run(&mut s, "tyrian.add_mask", &[("layer", Value::Int(2))]);
+    run(&mut s, "tyrian.invert_mask", &[("layer", Value::Int(2))]);
+    s.run(&on_mask(2, "size=60 hardness=0.5 color=1,1,1", &points(2, 60.0))).unwrap();
+    let before = shown(&s);
+    let alpha = |px: &[[u8; 4]], x: i64, y: i64| {
+        let inside = (0..i64::from(W)).contains(&x) && (0..i64::from(H)).contains(&y);
+        if inside { px[(y * i64::from(W) + x) as usize][3] } else { 0 }
+    };
+    let all = || (0..i64::from(H)).flat_map(|y| (0..i64::from(W)).map(move |x| (x, y)));
+    assert!(before.iter().any(|px| px[3] == 255) && before.iter().any(|px| px[3] == 0));
+    s.run(&move_by(2, 21, 90)).unwrap();
+    let moved = shown(&s);
+    assert!(all().all(|(x, y)| alpha(&moved, x, y) == alpha(&before, x - 21, y - 90)));
+    s.run(&move_by(2, -21, -90)).unwrap();
+    assert!(shown(&s) == before);
+    // Upside down around the middle of the canvas.
+    s.run(&on_layer("tyrian.flip_layer", 2, &[("direction", text("vertical")), ("at", Value::Float(135.0))])).unwrap();
+    let flipped = shown(&s);
+    assert!(all().all(|(x, y)| alpha(&flipped, x, y) == alpha(&before, x, i64::from(H) - 1 - y)));
+    let e = s.run(&on_mask(2, "size=60", &points(2, 60.0))).unwrap_err().to_string();
+    assert!(e.contains("the mask of layer 2 (`Layer 2`) is scaled, turned or flipped"), "{e}");
+}
+
+#[test]
+fn strokes_stay_on_a_layer_that_moves() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let (mut s, _) = shell();
+    open(&mut s, &file);
+    run(&mut s, "tyrian.add_layer", &[]);
+    // A grain lies still on the canvas, not on the layer.
+    let grain = d.path().join("grain.png");
+    tip(&grain, 32);
+    let mut brush = brush_model::text::read_brush("size=40 grain_image=x/1/multiply/false color=1,0,0").unwrap();
+    brush.grain.as_mut().unwrap().image = grain.to_str().unwrap().into();
+    let brush = brush_model::text::write_brush(&brush);
+    let int = Value::Int;
+    s.run(&stroke(2, &brush, &points(6, 60.0))).unwrap();
+    s.run(&move_by(2, 13, 50)).unwrap();
+    s.run(&stroke(2, &brush, &points(6, 90.0))).unwrap();
+    run(&mut s, "tyrian.add_mask", &[("layer", int(2))]);
+    s.run(&on_mask(2, "size=30 color=0,0,0", &points(3, 100.0))).unwrap();
+    s.run(&move_by(2, -5, 7)).unwrap();
+    s.run(&around("tyrian.rotate_layer", 2, &[("degrees", Value::Float(20.0))])).unwrap();
+    s.run(&around("tyrian.scale_layer", 2, &[("width", Value::Float(1.3))])).unwrap();
+    let (state, before) = (layers(&s).clone(), shown(&s));
+
+    // It is refused while it is turned, by hand and by command, and says what helps.
+    let at = points(2, 60.0);
+    let why = "layer 2 (`Layer 2`) is scaled, turned or flipped: reset it to paint on it";
+    let refused = |r: Result<String, String>| assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{r:?}");
+    refused(s.run(&stroke(2, RED, &at)).map_err(|e| e.to_string()));
+    refused(s.begin_stroke(at[0], 0).map(|_| String::new()));
+    run(&mut s, "tyrian.select_layer", &[("layer", int(2))]);
+    refused(s.begin_stroke(at[0], 0).map(|_| String::new()));
+    assert!(layers(&s).entry(2) == state.entry(2) && shown(&s) == before);
+
+    // The same in a new engine. `saving.rs` has strokes painted again after the moves.
+    let recipe = d.path().join("moved.recipe.hcl");
+    run(&mut s, "history.export_recipe", &[("path", text(recipe.to_str().unwrap()))]);
+    let (mut other, _) = shell();
+    open(&mut other, &file);
+    run(&mut other, "recipe.apply", &[("path", text(recipe.to_str().unwrap()))]);
+    assert!(shown(&other) == before, "from a recipe");
+    // Reset, it can be painted on, where the pointer is.
+    run(&mut s, "tyrian.reset_layer", &[("layer", int(2))]);
+    s.run(&stroke(2, "size=20 hardness=1 color=0,0,1", &[Point::new(280.0, 250.0, 0.0), Point::new(281.0, 250.0, 9.0)])).unwrap();
+    assert_eq!(pixel(&s, 280, 250), [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_layer_that_cannot_move_says_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0")), ("name", text("Sky"))]);
+    run(&mut s, "tyrian.add_group", &[("name", text("Set"))]);
+    let before = layers(&s).clone();
+    let float = Value::Float;
+    let wide = |w: f64, more: &[(&str, Value)]| around("tyrian.scale_layer", 1, &[&[("width", float(w))], more].concat());
+    for (edit, why) in [
+        (move_by(9, 1, 1), "no layer 9"),
+        (move_by(2, 1, 1), "layer 2 (`Sky`) is one colour everywhere, so it cannot move"),
+        (move_by(3, 1, 1), "layer 3 (`Set`) has nothing in it that can move"),
+        (move_by(1, i64::from(i32::MAX) + 1, 0), "too far from the canvas"),
+        (move_by(1, 0, i64::from(i32::MAX)), "is past"),
+        (wide(0.0, &[]), "width"),
+        (wide(1.0, &[("height", float(0.0001))]), "at least 0.001"),
+        (wide(2.0, &[("sampling", text("best"))]), "no sampling `best`; there are cubic, linear and nearest"),
+        (
+            on_layer("tyrian.flip_layer", 1, &[("direction", text("over")), ("at", float(1.0))]),
+            "no direction `over`; there are horizontal and vertical",
+        ),
+        (on_layer("tyrian.reset_layer", 1, &[]), "layer 1 (`Background`) is not scaled, turned or flipped"),
+    ] {
+        let e = s.run(&edit).unwrap_err().to_string();
+        assert!(e.contains(why), "{edit:?}: {e}");
+    }
+    assert_eq!((layers(&s), s.history().0.len()), (&before, 2));
+    let (samplings, picked) = offered(&s, "tyrian.scale_layer", "sampling");
+    assert_eq!((samplings.len(), picked), (3, Some(text("cubic"))));
+    assert_eq!(offered(&s, "tyrian.flip_layer", "direction").0.len(), 2);
 }
