@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "tyrian-adapter-raster"
+description = "Tyrian's raster engine: hadal's raster adapter, from the revision that Tyrian pins"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+# The revision of the root Cargo.toml.
+[dependencies]
+abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "50ff6c552554e51db4067e2ddb8f7f72f403ce6e" }
+abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "50ff6c552554e51db4067e2ddb8f7f72f403ce6e" }
+port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "50ff6c552554e51db4067e2ddb8f7f72f403ce6e" }
