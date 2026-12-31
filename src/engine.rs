@@ -879,6 +879,10 @@ fn deltas(have: &Graph, want: &Graph) -> Vec<GraphDelta> {
 type CanvasTile = ((u32, u32), Arc<[u8]>);
 
 fn for_canvas(to_srgb: &ToSrgb, tiles: Vec<CanvasTile>) -> Vec<CanvasTile> {
+    // 8-bit sRGB is what the canvas takes: nothing to convert, and nothing to copy.
+    if to_srgb.is_srgb() && tiles.iter().all(|(_, tile)| tile.len() == TILE_BYTES) {
+        return tiles;
+    }
     let out: Vec<OnceLock<CanvasTile>> = tiles.iter().map(|_| OnceLock::new()).collect();
     Pool::shared().for_each(Priority::Normal, tiles.into_iter().zip(&out), |((at, tile), out)| {
         let mut px = vec![0; TILE_BYTES];
@@ -916,10 +920,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use colour_convert::{Sample, Space};
 
     fn graph(layers: &[(u64, f32)]) -> Graph {
         let layer = |&(id, opacity): &(u64, f32)| Layer { opacity, ..Layer::new(LayerId(id), Content::pixels([0, 0])) };
         Graph { layers: layers.iter().map(layer).collect() }
+    }
+
+    #[test]
+    fn only_tiles_the_canvas_cannot_take_are_converted() {
+        let tiles = |bytes: usize| vec![((1, 2), Arc::<[u8]>::from(vec![7; bytes]))];
+        let srgb = |sample| ToSrgb::new(Space::Srgb, sample).unwrap();
+        let ready = tiles(TILE_BYTES);
+        assert!(Arc::ptr_eq(&for_canvas(&srgb(Sample::U8), ready.clone())[0].1, &ready[0].1), "8-bit sRGB is passed on");
+        let deep = for_canvas(&srgb(Sample::U16), tiles(2 * TILE_BYTES));
+        assert_eq!((deep[0].0, deep[0].1.len()), ((1, 2), TILE_BYTES), "16 bits become 8");
+        let linear = ToSrgb::new(Space::LinearSrgb, Sample::U8).unwrap();
+        assert!(for_canvas(&linear, tiles(TILE_BYTES))[0].1[0] > 7, "linear light is encoded");
     }
 
     #[test]
