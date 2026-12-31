@@ -4,9 +4,12 @@ Tyrian is the raster editor of Hadal. Read `CLAUDE.md` in `AbyssinianSystems/had
 
 ## What goes where
 
-- This repo holds one library crate, `abyss-hadal-tyrian`, and its tests. It never ships a binary: hadal links it into the suite (hadal ADR-003).
+- Tyrian is a program that Hadal starts, `hadal-app-tyrian` (hadal ADR-062). `src/main.rs` is the program, the rest of the crate `abyss-hadal-tyrian` is the app as a library, which the tests use.
+- `adapter/` is the raster engine as a second program, `tyrian-adapter-raster`: hadal's adapter from the pinned revision, under a name of its own. No engine code goes here.
+- `tests/program.rs` runs hadal's app conformance suite on both.
+- hadal builds the programs it ships from a revision of this repository, and shares no code with them. A change here reaches Hadal when hadal moves that revision.
 - Engine ports and adapters live in hadal, also the ones only Tyrian uses (hadal ADR-001).
-- hadal crates are pinned by git `rev`, with the URL spelled exactly `https://github.com/AbyssinianSystems/hadal`.
+- hadal crates are pinned by git `rev`, the same one in `Cargo.toml` and `adapter/Cargo.toml`, with the URL spelled exactly `https://github.com/AbyssinianSystems/hadal`.
 - `spikes/` is throwaway code with its own workspace. Its results are in `docs/`.
 - Decisions go in `adr/ADR-XXX-short-title.md`, same rules as hadal's `adr/README.md`. A decision about a port or an adapter goes in hadal.
 
