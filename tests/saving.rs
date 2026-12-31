@@ -160,6 +160,16 @@ fn paint(t: &mut Test, dir: &Path) -> Vec<Vec<[u8; 4]>> {
     let (degrees, middle) = (("degrees", Value::Float(25.0)), Value::Float(130.0));
     step(t, &|t| drop(t.run("tyrian.rotate_layer", &[("layer", int(2)), degrees.clone(), ("x", middle.clone()), ("y", middle.clone())])));
     step(t, &|t| t.stroke(1, -1, "size=20 color=1,1,0", &line(9, 240.0)));
+    // Strokes that go over the edges of a smaller canvas and of a larger one.
+    let size = |w, h| [("width", int(w)), ("height", int(h))];
+    step(t, &|t| drop(t.run("tyrian.crop", &[[("x", int(70)), ("y", int(20))], size(150, 200)].concat())));
+    step(t, &|t| t.stroke(1, -1, "size=30 color=0,1,1", &line(9, 40.0)));
+    step(t, &|t| drop(t.run("tyrian.resize_canvas", &size(320, 280))));
+    step(t, &|t| t.stroke(1, -1, "size=30 color=0,0,1 smudge=0.5", &line(9, 70.0)));
+    step(t, &|t| drop(t.run("tyrian.resize_image", &size(200, 0))));
+    step(t, &|t| drop(t.run("tyrian.rotate_image", &[("degrees", Value::Float(12.0))])));
+    step(t, &|t| drop(t.run("tyrian.add_layer", &[])));
+    step(t, &|t| t.stroke(3, -1, "size=30 color=1,0.5,0", &line(9, 90.0)));
     // Every picture is Hadal's by now.
     files.iter().skip(1).for_each(|f| std::fs::remove_file(f).unwrap());
     states
@@ -224,9 +234,9 @@ fn a_crash_loses_no_stroke() {
     let mut t = Test::new(d.path());
     t.run("doc.recover", &[]);
     assert!(t.shown() == states[last]);
-    assert_eq!(t.painted(), 10, "no document held them");
+    assert_eq!(t.painted(), 13, "no document held them");
     t.path("file.save_as", &d.path().join("one"));
-    t.stroke(1, -1, "size=20 color=0,0,1", &line(9, 100.0));
+    t.stroke(3, -1, "size=20 color=0,0,1", &line(9, 100.0));
     let more = t.shown();
     drop(t);
     let mut t = Test::new(d.path());

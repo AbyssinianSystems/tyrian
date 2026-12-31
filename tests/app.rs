@@ -157,10 +157,16 @@ fn rows(s: &Suite) -> Vec<(u64, usize)> {
     layers(s).rows().iter().map(|r| (r.entry.layer.id.0, r.depth)).collect()
 }
 
+/// How large the canvas is.
+fn canvas(s: &Suite) -> [u32; 2] {
+    layers(s).canvas().unwrap_or([W, H])
+}
+
 fn shown(s: &Suite) -> Vec<[u8; 4]> {
     let image = s.active_doc().unwrap().image().expect("pixels");
-    assert_eq!(image.size(), [f64::from(W), f64::from(H)]);
-    (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| image.pyramid.pixel(0, x.into(), y.into())).collect()
+    let [w, h] = canvas(s);
+    assert_eq!(image.size(), [f64::from(w), f64::from(h)]);
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| image.pyramid.pixel(0, x.into(), y.into())).collect()
 }
 
 /// The canvas is what the reference makes of the document's layers, within one step of 255.
@@ -177,7 +183,9 @@ fn compare(s: &Suite, what: &str, got: &[[f64; 4]], max: f64) {
 /// As [`compare`], for a document with strokes on its masks: `masks` has a layer's id, and what its mask
 /// shows of each of the picture's pixels, from 0 to 1.
 fn compare_masked(s: &Suite, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u64, &[f64])]) {
-    let spec = DocSpec { width: W, height: H, depth: Depth::U16, color_space: ColorSpace::Srgb };
+    let [width, height] = canvas(s);
+    assert_eq!(got.len(), (width * height) as usize, "{what}");
+    let spec = DocSpec { width, height, depth: Depth::U16, color_space: ColorSpace::Srgb };
     let mut tiles = Tiles::default();
     for ty in 0..H.div_ceil(TILE) {
         for tx in 0..W.div_ceil(TILE) {
@@ -202,7 +210,7 @@ fn compare_masked(s: &Suite, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u
     tiles.prune(&graph);
     let want = composite(&spec, &graph, &tiles);
     for (i, got) in got.iter().enumerate() {
-        let (x, y) = (i as u32 % W, i as u32 / W);
+        let (x, y) = (i as u32 % width, i as u32 / width);
         let (c, a) = unpremultiply(want.pixel(x, y).unwrap());
         let want = [c[0], c[1], c[2], a].map(|v| v * max);
         // The fainter a pixel is, the less its colour is known. With no alpha it has none.
@@ -592,10 +600,11 @@ fn export(s: &mut Suite, path: &Path) -> abyss_hadal_port_image_host::ImageData 
 
 /// Every sample of a 16-bit image.
 fn deep(image: &abyss_hadal_port_image_host::ImageData) -> Vec<[f64; 4]> {
-    let at = |x: u32, y: u32| ((y / TILE * W.div_ceil(TILE) + x / TILE) as usize, ((y % TILE * TILE + x % TILE) * 8) as usize);
+    let (w, h) = (image.info.width, image.info.height);
+    let at = |x: u32, y: u32| ((y / TILE * w.div_ceil(TILE) + x / TILE) as usize, ((y % TILE * TILE + x % TILE) * 8) as usize);
     let sample = |tile: &[u8], i: usize| f64::from(u16::from_ne_bytes([tile[i], tile[i + 1]]));
     let pixel = |(tile, i): (usize, usize)| [0, 2, 4, 6].map(|c| sample(&image.tiles[tile], i + c));
-    (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| pixel(at(x, y))).collect()
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pixel(at(x, y))).collect()
 }
 
 /// Writes the sample picture with colour data of its own.
@@ -1531,4 +1540,216 @@ fn a_layer_that_cannot_move_says_why() {
     let (samplings, picked) = offered(&s, "tyrian.scale_layer", "sampling");
     assert_eq!((samplings.len(), picked), (3, Some(text("cubic"))));
     assert_eq!(offered(&s, "tyrian.flip_layer", "direction").0.len(), 2);
+}
+
+fn crop(x: i64, y: i64, width: i64, height: i64) -> Invocation {
+    cmd("tyrian.crop", &[("x", Value::Int(x)), ("y", Value::Int(y)), ("width", Value::Int(width)), ("height", Value::Int(height))])
+}
+
+fn sized(id: &str, width: i64, height: i64, more: &[(&str, Value)]) -> Invocation {
+    cmd(id, &[&[("width", Value::Int(width)), ("height", Value::Int(height))], more].concat())
+}
+
+fn rotate_image(degrees: f64) -> Invocation {
+    cmd("tyrian.rotate_image", &[("degrees", Value::Float(degrees))])
+}
+
+fn flip_image(direction: &str) -> Invocation {
+    cmd("tyrian.flip_image", &[("direction", text(direction))])
+}
+
+#[test]
+fn the_image_crops_resizes_turns_and_flips_as_the_reference_shows() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let first = shown(&s);
+    // Another layer that is turned on its own, and one that is everywhere.
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#FF880060")), ("above", Value::Int(0))]);
+    s.run(&around("tyrian.rotate_layer", 1, &[("degrees", Value::Float(10.0))])).unwrap();
+    let mut states = vec![(layers(&s), shown(&s))];
+    let (image, side) = ("tyrian.resize_image", "tyrian.resize_canvas");
+    let edits = [
+        (crop(20, 30, 250, 200), [250, 200]),
+        // Past two edges.
+        (crop(-15, 100, 200, 170), [200, 170]),
+        (sized(side, 290, 263, &[("anchor", text("bottom-right"))]), [290, 263]),
+        (sized(side, 200, 300, &[]), [200, 300]),
+        // Proportions are kept unless both are given.
+        (sized(image, 260, 0, &[]), [260, 390]),
+        (sized(image, 0, 260, &[("sampling", text("linear"))]), [173, 260]),
+        (sized(image, 280, 100, &[("sampling", text("nearest"))]), [280, 100]),
+        (rotate_image(90.0), [100, 280]),
+        (rotate_image(-33.0), [237, 290]),
+        (flip_image("horizontal"), [237, 290]),
+        (flip_image("vertical"), [237, 290]),
+        (rotate_image(180.0), [237, 290]),
+        (on_layer("tyrian.reset_layer", 1, &[]), [237, 290]),
+    ];
+    for (edit, size) in edits {
+        s.run(&edit).unwrap_or_else(|e| panic!("{edit:?}: {e}"));
+        assert_eq!(canvas(&s), size, "{edit:?}");
+        check(&s, &format!("{edit:?}"));
+        states.push((layers(&s), shown(&s)));
+    }
+    assert!(states.windows(2).all(|w| w[0].1 != w[1].1), "every one shows");
+    let out = export(&mut s, &d.path().join("out.png"));
+    assert_eq!([out.info.width, out.info.height], [237, 290]);
+    // Resampling is not exact to one step of 65535.
+    let out: Vec<_> = deep(&out).into_iter().map(|px| px.map(|v| v / 257.0)).collect();
+    compare(&s, "exported", &out, 255.0);
+    for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
+        run(&mut s, "history.undo", &[]);
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "undo to {n}");
+    }
+    for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
+        run(&mut s, "history.redo", &[]);
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "redo to {n}");
+    }
+
+    let recipe = d.path().join("image.recipe.hcl");
+    run(&mut s, "history.export_recipe", &[("path", text(recipe.to_str().unwrap()))]);
+    let (mut other, _) = shell();
+    open(&mut other, &d.path().join("in.png"));
+    assert!(shown(&other) == first);
+    run(&mut other, "recipe.apply", &[("path", text(recipe.to_str().unwrap()))]);
+    assert!(layers(&other) == layers(&s) && shown(&other) == shown(&s), "from a recipe");
+}
+
+/// Pixels come out where they should, to the pixel, with strokes and masks on them.
+#[test]
+fn everything_stays_lined_up_when_the_image_changes() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    let int = Value::Int;
+    run(&mut s, "tyrian.add_layer", &[]);
+    s.run(&stroke(2, "size=40 color=1,0,0", &points(9, 100.0))).unwrap();
+    run(&mut s, "tyrian.add_mask", &[("layer", int(2))]);
+    s.run(&on_mask(2, "size=30 color=0,0,0", &points(3, 110.0))).unwrap();
+    run(&mut s, "tyrian.add_mask", &[("layer", int(1))]);
+    s.run(&on_mask(1, "size=60 color=0,0,0", &points(9, 200.0))).unwrap();
+    watch.take();
+
+    // Runs an edit, and looks where each pixel of the new canvas was on the old one.
+    let moves = |s: &mut Suite, edit: Invocation, from: &dyn Fn(i64, i64) -> (i64, i64)| {
+        let ([w, h], before) = (canvas(s).map(i64::from), shown(s));
+        s.run(&edit).unwrap_or_else(|e| panic!("{edit:?}: {e}"));
+        let ([nw, nh], after) = (canvas(s).map(i64::from), shown(s));
+        for (x, y) in (0..nh).flat_map(|y| (0..nw).map(move |x| (x, y))) {
+            let (u, v) = from(x, y);
+            // What comes into view is not looked at here.
+            if (0..w).contains(&u) && (0..h).contains(&v) {
+                let (got, want) = (after[(y * nw + x) as usize], before[(v * w + u) as usize]);
+                // Resampled at whole pixels, a value may still round the other way.
+                let near = got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1);
+                assert!(near, "{edit:?}: {x},{y} is {got:?}, not {want:?}");
+            }
+        }
+    };
+    let whole = shown(&s);
+    moves(&mut s, crop(150, 60, 100, 120), &|x, y| (x + 150, y + 60));
+    // Cut-off pixels are only out of sight.
+    let back = sized("tyrian.resize_canvas", 250, 180, &[("anchor", text("bottom-right"))]);
+    moves(&mut s, back, &|x, y| (x - 150, y - 60));
+    moves(&mut s, sized("tyrian.resize_canvas", 300, 270, &[("anchor", text("top-left"))]), &|x, y| (x, y));
+    assert!(shown(&s) == whole);
+    moves(&mut s, sized("tyrian.resize_canvas", 331, 270, &[("anchor", text("right"))]), &|x, y| (x - 31, y));
+    moves(&mut s, sized("tyrian.resize_canvas", 301, 200, &[]), &|x, y| (x + 15, y + 35));
+    moves(&mut s, rotate_image(90.0), &|x, y| (y, 199 - x));
+    moves(&mut s, flip_image("horizontal"), &|x, y| (199 - x, y));
+    moves(&mut s, rotate_image(180.0), &|x, y| (199 - x, 300 - y));
+    moves(&mut s, sized("tyrian.resize_image", 400, 0, &[("sampling", text("nearest"))]), &|x, y| (x / 2, y / 2));
+    moves(&mut s, sized("tyrian.resize_image", 200, 0, &[("sampling", text("nearest"))]), &|x, y| (x * 2, y * 2));
+    moves(&mut s, flip_image("vertical"), &|x, y| (x, 300 - y));
+    moves(&mut s, rotate_image(-90.0), &|x, y| (199 - y, x));
+    moves(&mut s, flip_image("vertical"), &|x, y| (x, 199 - y));
+    moves(&mut s, flip_image("horizontal"), &|x, y| (300 - x, y));
+    assert_eq!(watch.count("begin"), 0, "nothing is painted again");
+}
+
+#[test]
+fn a_stroke_ends_at_the_edge_of_the_canvas_it_was_painted_on() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_layer", &[]);
+    s.run(&crop(100, 0, 120, 270)).unwrap();
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(2))]);
+    // By hand, over the right edge, which is at 220 of the first canvas.
+    let at = [Point::new(60.0, 50.0, 0.0), Point::new(118.0, 50.0, 90.0)];
+    run(&mut s, "brush.use", &[("brush", text(RED))]);
+    let jobs = s.begin_stroke(at[0], 0).unwrap();
+    finish(&mut s, jobs).unwrap();
+    let jobs = s.add_to_stroke(&at[1..]);
+    finish(&mut s, jobs).unwrap();
+    let (done, jobs) = s.end_stroke().unwrap();
+    done.unwrap();
+    finish(&mut s, jobs).unwrap();
+    assert_eq!(pixel(&s, 119, 50), [255, 0, 0, 255]);
+    run(&mut s, "tyrian.resize_canvas", &[("width", Value::Int(300)), ("height", Value::Int(270)), ("anchor", text("left"))]);
+    assert_eq!(pixel(&s, 119, 50), [255, 0, 0, 255]);
+    check_no_red(&s, 120);
+    // Painted again, by an engine that has none of its tiles, it ends there too.
+    let before = shown(&s);
+    s.run(&move_by(2, 0, 5)).unwrap();
+    *watch.hang.lock().unwrap() = Some("delta");
+    watch.take();
+    s.run(&move_by(2, 0, -5)).unwrap();
+    assert!(watch.count("document") >= 1 && shown(&s) == before);
+}
+
+/// There is nothing red from `x` on, on the line of the stroke.
+fn check_no_red(s: &Suite, x: u32) {
+    assert!((x..x + 40).all(|x| pixel(s, x, 50) != [255, 0, 0, 255]));
+}
+
+#[test]
+fn layers_that_changed_with_the_image_say_so() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    s.run(&sized("tyrian.resize_image", 150, 0, &[])).unwrap();
+    let error = |s: &mut Suite, edit: Invocation| s.run(&edit).unwrap_err().to_string();
+    let e = error(&mut s, on_layer("tyrian.reset_layer", 1, &[]));
+    assert!(e.contains("is not scaled, turned or flipped"), "{e}");
+    let e = error(&mut s, stroke(1, RED, &[Point::new(70.0, 50.0, 0.0)]));
+    assert!(e.contains("layer 1 (`Background`) changed with the whole image") && e.contains("paint on a new layer"), "{e}");
+    // A new layer takes strokes, where the pointer is.
+    run(&mut s, "tyrian.add_layer", &[]);
+    s.run(&stroke(2, RED, &[Point::new(70.0, 50.0, 0.0), Point::new(72.0, 50.0, 9.0)])).unwrap();
+    assert_eq!(pixel(&s, 70, 50), [255, 0, 0, 255]);
+}
+
+#[test]
+fn image_edits_that_make_no_sense_say_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let before = layers(&s);
+    for (edit, why) in [
+        (crop(300, 0, 10, 10), "off the canvas, which is 300 x 270"),
+        (crop(-20, 0, 20, 10), "off the canvas"),
+        (crop(i64::MAX, 0, i64::MAX, 10), "off the canvas"),
+        (crop(0, 0, 0, 10), "width"),
+        (crop(0, 0, i64::MAX, 10), "at most 134 megapixels"),
+        (sized("tyrian.resize_canvas", 100_000, 100_000, &[]), "cannot be 100000 x 100000"),
+        (sized("tyrian.resize_canvas", i64::MAX, i64::MAX, &[]), "megapixels"),
+        (sized("tyrian.resize_canvas", 10, 10, &[("anchor", text("up"))]), "no anchor `up`; there are center, top-left, "),
+        (sized("tyrian.resize_image", 0, 0, &[]), "give a width, a height or both"),
+        (sized("tyrian.resize_image", 100_000, 0, &[]), "megapixels"),
+        (sized("tyrian.resize_image", 10, 0, &[("sampling", text("best"))]), "no sampling `best`"),
+        (flip_image("over"), "no direction `over`"),
+    ] {
+        let e = s.run(&edit).unwrap_err().to_string();
+        assert!(e.contains(why), "{edit:?}: {e}");
+    }
+    assert_eq!((layers(&s), s.history().0.len()), (before, 0));
+    let (anchors, picked) = offered(&s, "tyrian.resize_canvas", "anchor");
+    assert_eq!((anchors.len(), picked), (9, Some(text("center"))));
+    // They need no layer.
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(1))]);
+    s.run(&crop(0, 0, 10, 20)).unwrap();
+    s.run(&rotate_image(90.0)).unwrap();
+    assert_eq!(canvas(&s), [20, 10]);
 }

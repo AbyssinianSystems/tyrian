@@ -4,12 +4,13 @@
 //! A document's layers: what its commands edit and its engine follows. It holds strokes, but no pixels.
 
 use crate::commands::{PASS_THROUGH, blend_name};
-use crate::moving::Change;
+use crate::moving::{Base, Change, transform_of};
 use crate::painting::Place;
 use crate::painting::Strokes;
-use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId, Mask, MaskStep, Plane};
+use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId, MAX_PIXELS, Mask, MaskStep, Plane};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// The layer that shows the file the document was opened from.
 pub const BACKGROUND: LayerId = LayerId(1);
@@ -26,6 +27,8 @@ pub struct Entry {
     /// What was painted on its mask, as the mask's tiles take it: inverting the mask turns round how they
     /// are read, so strokes made while it is inverted are kept turned round. Empty without a mask.
     pub(crate) mask_strokes: Strokes,
+    /// Where changes of the whole image put it.
+    pub(crate) base: Base,
 }
 
 /// The one mask a layer can have: white everywhere, which shows the layer, until it is painted on.
@@ -38,7 +41,7 @@ pub(crate) fn is_mask_inverted(layer: &Layer) -> bool {
 
 impl Entry {
     fn new(name: String, layer: Layer) -> Entry {
-        Entry { name, layer, strokes: Strokes::default(), mask_strokes: Strokes::default() }
+        Entry { name, layer, strokes: Strokes::default(), mask_strokes: Strokes::default(), base: Base::default() }
     }
 
     pub fn is_group(&self) -> bool {
@@ -64,6 +67,11 @@ impl Entry {
         self.layer.planes().any(|plane| self.layer.is_resampled(plane))
     }
 
+    /// Whether it was scaled, turned or flipped on its own, and not only with the whole image.
+    fn has_changed_place(&self) -> bool {
+        self.layer.planes().any(|plane| transform_of(&self.layer, plane) != self.base.of(plane))
+    }
+
     /// Its blend mode as `tyrian.set_layer_blend` names it.
     pub fn blend_name(&self) -> &'static str {
         match self.layer.content {
@@ -81,12 +89,28 @@ pub struct Row<'a> {
     pub depth: usize,
 }
 
+/// The file a document was opened from, and how large its image is once someone has looked.
+#[derive(Debug)]
+struct Source {
+    path: PathBuf,
+    size: OnceLock<[u32; 2]>,
+}
+
+impl PartialEq for Source {
+    fn eq(&self, o: &Source) -> bool {
+        self.path == o.path
+    }
+}
+
 /// The layers and groups of a document. Cheap to clone: the shell does it for every engine request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layers {
     /// Bottom to top among those with the same parent, as in the port's [`Graph`]. Where a group stands
     /// relative to what is in it means nothing.
     entries: Arc<Vec<Entry>>,
+    source: Arc<Source>,
+    /// How large the canvas is. `None`: as large as the opened image.
+    canvas: Option<[u32; 2]>,
     /// The next new layer's id. Undoing an addition gives its id back, so commands that replay the
     /// edits still name the right layers.
     next: u64,
@@ -98,10 +122,45 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// The document an image file opens as.
-    pub fn of_image() -> Layers {
+    /// The document the image file `source` opens as.
+    pub fn of_image(source: impl Into<PathBuf>) -> Layers {
         let background = Entry::new("Background".into(), Layer::new(BACKGROUND, Content::pixels([0, 0])));
-        Layers { entries: Arc::new(vec![background]), next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), on_mask: false }
+        let source = Arc::new(Source { path: source.into(), size: OnceLock::new() });
+        let entries = Arc::new(vec![background]);
+        Layers { entries, source, canvas: None, next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), on_mask: false }
+    }
+
+    /// How large the canvas is, if that was ever changed. If not, it is as large as the opened image.
+    pub fn canvas(&self) -> Option<[u32; 2]> {
+        self.canvas
+    }
+
+    /// How large the canvas is. `look` gets the size of the opened image from its file, if the engine has not
+    /// said it yet ([`Layers::opened`]).
+    pub(crate) fn size(&self, look: impl FnOnce(&Path) -> Result<[u32; 2], String>) -> Result<[u32; 2], String> {
+        match self.canvas.or(self.source.size.get().copied()) {
+            Some(size) => Ok(size),
+            None => look(&self.source.path).map(|size| *self.source.size.get_or_init(|| size)),
+        }
+    }
+
+    /// Notes how large the opened image is, for all states of the document.
+    pub(crate) fn opened(&self, size: [u32; 2]) {
+        self.source.size.get_or_init(|| size);
+    }
+
+    /// Makes the canvas `size` large, after `change` to where everything is on it.
+    pub(crate) fn change_image(&mut self, size: [f64; 2], change: Change) -> Result<(), String> {
+        let [w, h] = size;
+        if w < 1.0 || h < 1.0 || w * h > MAX_PIXELS as f64 {
+            let most = MAX_PIXELS / 1_000_000;
+            return Err(format!("the image cannot be {w} x {h}: it has at least one pixel and at most {most} megapixels"));
+        }
+        let mut done = Ok(());
+        self.change(|entries| done = entries.iter_mut().try_for_each(|e| change.apply(&mut e.layer, &mut e.base, true).map(drop)))?;
+        done?;
+        self.canvas = Some(size.map(|v| v as u32));
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -173,7 +232,10 @@ impl Layers {
 
     pub(crate) fn remove_mask(&mut self, id: i64) -> Result<(), String> {
         let at = self.masked(id)?;
-        self.change(|entries| (entries[at].layer.mask, entries[at].mask_strokes) = (None, Strokes::default()))?;
+        self.change(|entries| {
+            let e = &mut entries[at];
+            (e.layer.mask, e.mask_strokes, e.base.mask) = (None, Strokes::default(), None);
+        })?;
         self.on_mask &= self.selected != Some(self.entries[at].layer.id);
         Ok(())
     }
@@ -256,7 +318,7 @@ impl Layers {
         let entry = &self.entries[self.position(id)?];
         let within: HashSet<LayerId> =
             self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), entry.layer.id)).collect();
-        if matches!(change, Change::Reset) && !self.entries.iter().any(|e| within.contains(&e.layer.id) && e.is_transformed()) {
+        if matches!(change, Change::Reset) && !self.entries.iter().any(|e| within.contains(&e.layer.id) && e.has_changed_place()) {
             return Err(format!("layer {id} (`{}`) is not scaled, turned or flipped", entry.name));
         }
         let nothing = match entry.layer.content {
@@ -266,8 +328,8 @@ impl Layers {
         let nothing = format!("layer {id} (`{}`) {nothing}", entry.name);
         let mut done = Ok(false);
         self.change(|entries| {
-            let layers = entries.iter_mut().map(|e| &mut e.layer).filter(|l| within.contains(&l.id));
-            done = layers.map(|l| change.apply(l)).try_fold(false, |any, one| one.map(|one| any | one));
+            let entries = entries.iter_mut().filter(|e| within.contains(&e.layer.id));
+            done = entries.map(|e| change.apply(&mut e.layer, &mut e.base, false)).try_fold(false, |any, one| one.map(|one| any | one));
         })?;
         if done? { Ok(()) } else { Err(nothing) }
     }
@@ -346,7 +408,7 @@ mod tests {
     }
 
     fn three() -> Layers {
-        let mut l = Layers::of_image();
+        let mut l = Layers::of_image("a.png");
         l.add(Content::pixels([0, 0]), "", -1, 0).unwrap();
         l.add(Content::pixels([0, 0]), "Top", -1, 0).unwrap();
         l

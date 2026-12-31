@@ -78,7 +78,10 @@ struct Held {
     /// The file's pixels, shared with the engine's copy. Kept for when the background comes back
     /// after it was deleted, and for a new adapter.
     background: LayerTiles,
+    /// The document as the engine has it, which is as large as the canvas is.
     spec: DocSpec,
+    /// How large the file's image is.
+    file: [u32; 2],
     /// The file's colour data behind `spec`, for exports.
     colour: Colour,
     to_srgb: ToSrgb,
@@ -195,6 +198,7 @@ impl RasterEngine {
         let at = |i: usize| ((i as u32 % cols) as i32, (i as u32 / cols) as i32);
         Ok(Held {
             background: tiles.into_iter().enumerate().map(|(i, t)| (at(i), t)).collect(),
+            file: [spec.width, spec.height],
             spec,
             colour,
             to_srgb,
@@ -216,13 +220,19 @@ impl RasterEngine {
         let Running { rt, client } = self.running.as_ref().expect("running");
         let held = self.docs.get_mut(&id).expect("read before");
         let graph = in_document_colours(want.graph(), &held.spec.color_space);
-        let size = (held.spec.width, held.spec.height);
+        let mut hand = Hand { rt, client, images: &*self.images, pictures: &mut self.pictures };
+        let [w, h] = want.canvas().unwrap_or(held.file);
+        let size = (w, h);
+        if held.doc.is_some() && (held.spec.width, held.spec.height) != size {
+            hand.close_stroke(held, want)?;
+            hand.resize(held, size)?;
+        }
         if held.doc.is_none() {
             held.forget();
+            (held.spec.width, held.spec.height) = size;
             held.doc = Some(block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?);
-            held.stale.extend(tiles_under(size, 0, &[[0, 0, size.0, size.1]]));
+            held.stale = tiles_under(size, 0, &[[0, 0, size.0, size.1]]).into_iter().collect();
         }
-        let mut hand = Hand { rt, client, images: &*self.images, pictures: &mut self.pictures };
         let deltas = deltas(held.doc.as_ref().expect("just set").graph(), &graph);
         // The document takes no other edit while a stroke is open.
         let goes_on = |o: &Open| live.is_some_and(|l| l.id == o.id) && deltas.is_empty() && held.has_painted(want);
@@ -265,12 +275,13 @@ impl RasterEngine {
         }
         held.stale.clear();
         match &mut held.pixels {
-            Some(pixels) => {
+            Some(pixels) if (pixels.width, pixels.height) == size => {
                 pixels.replace_tiles(tiles);
                 docs.edit_pixels(id, pixels.snapshot());
             }
-            // The first time every tile is stale, and they are in the pyramid's order.
-            None => {
+            // The first time, and on a canvas of another size, every tile is stale, and they are in the
+            // pyramid's order.
+            _ => {
                 let pixels = Pyramid::from_shared_tiles(size.0, size.1, tiles.into_iter().map(|(_, px)| px));
                 docs.set_pixels(id, pixels.snapshot());
                 held.pixels = Some(pixels);
@@ -339,11 +350,12 @@ impl Held {
     /// The pictures of all layers and masks, if any is not as it was. Only those that changed are made.
     fn new_thumbnails(&mut self, want: &Layers) -> Option<Thumbnails> {
         let graph = self.doc.as_ref()?.graph();
+        let canvas = (self.spec.width, self.spec.height);
         let subject = |place: Place| {
             let layer = graph.layer(place.0)?;
             let (offset, back) = (layer.offset(place.1)?, transform_of(layer, place.1).and_then(|t| t.inverse()));
             let (outside, inverted) = (layer.outside(place.1).unwrap_or(0.0), place.1 != Plane::Pixels && is_mask_inverted(layer));
-            Some((place, Subject { plane: place.1, tiles: self.tiles(place), offset, back, outside, inverted }))
+            Some((place, Subject { plane: place.1, tiles: self.tiles(place), offset, back, outside, inverted, canvas }))
         };
         let subjects: Vec<_> = want.places().filter_map(|(place, _)| subject(place)).collect();
         let mut had = std::mem::take(&mut self.thumbnails);
@@ -352,7 +364,7 @@ impl Held {
             let kept = had.remove(&place).filter(|(of, _)| of.is_same(&subject));
             let made = kept.unwrap_or_else(|| {
                 changed = true;
-                let shown = picture(&subject, (self.spec.width, self.spec.height), self.spec.depth, &self.to_srgb);
+                let shown = picture(&subject, self.spec.depth, &self.to_srgb);
                 (subject, shown)
             });
             self.thumbnails.insert(place, made);
@@ -454,9 +466,26 @@ impl Hand<'_> {
                 from
             }
         };
+        // Those that were painted on a canvas of the same size, together.
+        let strokes: Vec<_> = want.painted().enumerate().skip(from).collect();
+        let file = held.file;
+        for run in strokes.chunk_by(|a, b| a.1.canvas_or(file) == b.1.canvas_or(file)) {
+            let size = run[0].1.canvas_or(file);
+            if size == (held.spec.width, held.spec.height) {
+                self.paint(held, place, want, run)?;
+            } else {
+                self.paint_on_another_canvas(held, place, want, run, size)?;
+            }
+        }
+        held.painted.insert(place, want.clone());
+        Ok(())
+    }
+
+    /// Paints some of the strokes `want`, each with the layer where it was then.
+    fn paint(&mut self, held: &mut Held, place: Place, want: &Strokes, run: &[(usize, &Painted)]) -> Result<(), String> {
         // Where it is now, if it has to go back to where a stroke was painted.
         let mut now = None;
-        for (i, Painted { stroke: Stroke { setup, points }, at }) in want.painted().enumerate().skip(from) {
+        for (i, Painted { stroke: Stroke { setup, points }, at, .. }) in run {
             let tiles = held.tiles(place);
             let layer = held.doc().graph().layer(place.0).ok_or("a layer to paint on is gone")?;
             if layer.offset(place.1) != Some(*at) || layer.is_resampled(place.1) {
@@ -472,8 +501,69 @@ impl Hand<'_> {
         if let Some(layer) = now {
             self.set_layer(held, layer)?;
         }
-        held.painted.insert(place, want.clone());
         Ok(())
+    }
+
+    /// As [`Hand::paint`], for strokes from when the canvas had another size. The edge of the canvas cuts a
+    /// stroke off, so they are painted in a document of that size, with nothing but this layer in it.
+    fn paint_on_another_canvas(
+        &mut self,
+        held: &mut Held,
+        place: Place,
+        want: &Strokes,
+        run: &[(usize, &Painted)],
+        (width, height): (u32, u32),
+    ) -> Result<(), String> {
+        let before = held.tiles(place);
+        let layer = held.doc().graph().layer(place.0).ok_or("a layer to paint on is gone")?.clone();
+        let layer = Layer { parent: None, clip: false, ..layer };
+        let spec = DocSpec { width, height, ..held.spec.clone() };
+        let doc = block(self.rt, self.client.create(spec.clone(), Graph { layers: vec![layer] })).map_err(failed)?;
+        let main = (held.doc.replace(doc), std::mem::replace(&mut held.spec, spec), std::mem::take(&mut held.stale));
+        let tiles = changes(&LayerTiles::new(), &before);
+        let written = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, tiles)).map(drop).map_err(failed);
+        let painted = written.and_then(|()| self.paint(held, place, want, run));
+        let after = held.tiles(place);
+        let there = held.doc.take();
+        (held.doc, held.spec, held.stale) = main;
+        if let Some(doc) = there {
+            self.close(doc);
+        }
+        painted?;
+        let changed = block(self.rt, self.client.write_tiles(held.doc(), place.0, place.1, changes(&before, &after)));
+        held.settle(changed).map_err(failed)
+    }
+
+    /// Gives the adapter the document on a canvas of another size, which to the port is another document. No
+    /// tile is painted again. If it fails, the next update starts from nothing.
+    fn resize(&mut self, held: &mut Held, size: (u32, u32)) -> Result<(), String> {
+        let painted = std::mem::take(&mut held.painted);
+        let graph = held.doc().graph().clone();
+        let planes = graph.layers.iter().flat_map(|l| l.planes().map(|p| (l.id, p)));
+        let tiles: Vec<_> = planes.map(|place| (place, held.tiles(place))).filter(|(_, t)| !t.is_empty()).collect();
+        // First, so that the adapter never holds both.
+        let old = held.doc.take().expect("there is one");
+        held.forget();
+        self.close(old);
+        (held.spec.width, held.spec.height) = size;
+        let mut doc = block(self.rt, self.client.create(held.spec.clone(), graph)).map_err(failed)?;
+        for ((layer, plane), tiles) in tiles {
+            let tiles = changes(&LayerTiles::new(), &tiles);
+            if let Err(e) = block(self.rt, self.client.write_tiles(&mut doc, layer, plane, tiles)) {
+                self.close(doc);
+                return Err(failed(e));
+            }
+        }
+        (held.doc, held.painted) = (Some(doc), painted);
+        held.stale = tiles_under(size, 0, &[[0, 0, size.0, size.1]]).into_iter().collect();
+        Ok(())
+    }
+
+    fn close(&self, doc: RasterDoc) {
+        if let Err(e) = block(self.rt, self.client.close(doc)) {
+            // The adapter may keep the document; nothing else will retry.
+            tracing::warn!("the raster engine could not close a document: {e}");
+        }
     }
 
     fn set_layer(&self, held: &mut Held, layer: Layer) -> Result<(), String> {
@@ -536,6 +626,7 @@ impl PortEngine<Layers> for RasterEngine {
         for (id, source, name, layers, live, kept) in wanted {
             let new = !self.docs.contains_key(&id);
             let read = |mut held: Held| {
+                layers.opened(held.file);
                 if let Some(path) = &kept {
                     match kept::read(path, &layers, held.spec.depth, &held.background) {
                         Ok(moments) => held.moments.open(moments),

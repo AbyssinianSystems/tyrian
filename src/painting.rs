@@ -6,6 +6,7 @@
 
 use crate::Tyrian;
 use crate::layers::{Entry, Layers, MASK};
+use crate::moving::transform_of;
 use abyss_hadal_app::{Images, Painter};
 use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
 use brush_model::commands::Target;
@@ -31,6 +32,16 @@ pub(crate) struct Painted {
     /// Where the layer or the mask was on the canvas. The stroke's points are on the canvas, so when it is
     /// painted again after a move, it has to be from there.
     pub at: [i32; 2],
+    /// How large the canvas was, which nothing is painted past. `None`: as large as the opened image.
+    pub canvas: Option<[u32; 2]>,
+}
+
+impl Painted {
+    /// How large the canvas was that it was painted on, for a document whose file's image is `file` large.
+    pub(crate) fn canvas_or(&self, file: [u32; 2]) -> (u32, u32) {
+        let [w, h] = self.canvas.unwrap_or(file);
+        (w, h)
+    }
 }
 
 fn same(a: &Arc<Painted>, b: &Arc<Painted>) -> bool {
@@ -54,8 +65,8 @@ impl Strokes {
         self.0.iter().map(|p| &**p)
     }
 
-    pub(crate) fn push(&mut self, stroke: Stroke, at: [i32; 2]) {
-        Arc::make_mut(&mut self.0).push(Arc::new(Painted { stroke, at }));
+    pub(crate) fn push(&mut self, stroke: Stroke, at: [i32; 2], canvas: Option<[u32; 2]>) {
+        Arc::make_mut(&mut self.0).push(Arc::new(Painted { stroke, at, canvas }));
     }
 
     pub(crate) fn first(&self, n: usize) -> Strokes {
@@ -113,6 +124,10 @@ fn place(e: &Entry, plane: Plane) -> Result<[i32; 2], String> {
     let what = if plane == Plane::Pixels { "" } else { "the mask of " };
     let name = || format!("{what}layer {} (`{}`)", e.layer.id.0, e.name);
     if e.layer.is_resampled(plane) {
+        // Nothing of its own to reset.
+        if transform_of(&e.layer, plane) == e.base.of(plane) {
+            return Err(format!("{} changed with the whole image, and brushes do not follow that yet: paint on a new layer", name()));
+        }
         return Err(format!("{} is scaled, turned or flipped: reset it to paint on it, or paint on another layer", name()));
     }
     e.layer.offset(plane).ok_or_else(|| format!("{} has nothing to paint on", name()))
@@ -142,12 +157,13 @@ impl Painter<Layers> for Tyrian {
     }
 
     fn paint(&self, layers: &mut Layers, target: Target, stroke: Stroke) -> Result<(), String> {
+        let canvas = layers.canvas();
         let entry = layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?;
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
         let Some(mask) = target.mask else {
             paintable(entry)?;
             let at = place(entry, Plane::Pixels)?;
-            return layers.set(id, |e| e.strokes.push(stroke, at));
+            return layers.set(id, |e| e.strokes.push(stroke, at, canvas));
         };
         if !entry.has_mask() || Plane::Mask(mask) != MASK {
             return Err(format!("layer {id} (`{}`) has no mask {mask}", entry.name));
@@ -158,7 +174,7 @@ impl Painter<Layers> for Tyrian {
         let at = place(entry, MASK)?;
         let Stroke { setup, points } = stroke;
         let stroke = Stroke { setup: for_mask(setup, entry.is_mask_inverted()), points };
-        layers.set(id, |e| e.mask_strokes.push(stroke, at))
+        layers.set(id, |e| e.mask_strokes.push(stroke, at, canvas))
     }
 }
 
@@ -283,7 +299,7 @@ mod tests {
     fn strokes(xs: &[u8]) -> Strokes {
         let mut out = Strokes::default();
         for x in xs {
-            out.push(Stroke { points: vec![Point::new(f32::from(*x), 0.0, 0.0)], ..Stroke::default() }, [0, 0]);
+            out.push(Stroke { points: vec![Point::new(f32::from(*x), 0.0, 0.0)], ..Stroke::default() }, [0, 0], None);
         }
         out
     }
@@ -298,8 +314,11 @@ mod tests {
         assert!(!a.starts_with(&strokes(&[2])) && !strokes(&[1, 2]).starts_with(&a));
         assert_eq!((a.first(2), a.first(3)), (strokes(&[1, 2]), a));
         let mut moved = strokes(&[1, 2]);
-        moved.push(strokes(&[3]).iter().next().unwrap().clone(), [4, 0]);
+        moved.push(strokes(&[3]).iter().next().unwrap().clone(), [4, 0], None);
         assert_ne!(moved, strokes(&[1, 2, 3]), "the same stroke on a layer that was elsewhere");
+        let mut cropped = strokes(&[1, 2]);
+        cropped.push(strokes(&[3]).iter().next().unwrap().clone(), [0, 0], Some([5, 5]));
+        assert_ne!(cropped, strokes(&[1, 2, 3]), "or on another canvas");
     }
 
     #[test]

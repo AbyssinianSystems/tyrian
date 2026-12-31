@@ -31,6 +31,24 @@ const GROUPS: &str = "tyrian.groups";
 const BLEND_MODES: &str = "tyrian.blend_modes";
 const SAMPLINGS: &str = "tyrian.samplings";
 const DIRECTIONS: &str = "tyrian.directions";
+const ANCHORS: &str = "tyrian.anchors";
+
+/// The command that crops, which Hadal's crop tool runs.
+pub(crate) const CROP: &str = "tyrian.crop";
+
+/// What of the picture stays in place when the canvas changes size: its name, how the form shows it, and
+/// how much of the new space goes to its left and above it, in halves.
+const SIDES: [(&str, &str, [i64; 2]); 9] = [
+    ("center", "Middle", [1, 1]),
+    ("top-left", "Top left", [0, 0]),
+    ("top", "Top", [1, 0]),
+    ("top-right", "Top right", [2, 0]),
+    ("left", "Left", [0, 1]),
+    ("right", "Right", [2, 1]),
+    ("bottom-left", "Bottom left", [0, 2]),
+    ("bottom", "Bottom", [1, 2]),
+    ("bottom-right", "Bottom right", [2, 2]),
+];
 
 /// The values of the list named `source`.
 pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
@@ -50,6 +68,7 @@ pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
             blend_modes(layers.entries().iter().any(Entry::is_group)).map(mode).collect()
         }
         SAMPLINGS => vec![word("cubic", "Cubic: sharp"), word("linear", "Linear: soft"), word("nearest", "Nearest: hard pixels")],
+        ANCHORS => SIDES.iter().map(|(name, label, _)| word(name, label)).collect(),
         DIRECTIONS => vec![word("horizontal", "Left and right"), word("vertical", "Top and bottom")],
         _ => vec![],
     };
@@ -113,7 +132,7 @@ fn new_canvas(a: &Args, images: Arc<dyn Images>) -> Result<NewFile, String> {
 }
 
 pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
-    let images = images.clone();
+    let (images, images_too) = (images.clone(), images);
     let side = |name, help| ParamSpec::required(name, ParamKind::Int { min: Some(1), max: None }, help);
     r.create(
         CommandSpec::new("tyrian.new", "New canvas", Kind::App)
@@ -219,6 +238,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         |l, a| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
     );
     register_places(r);
+    register_image(r, images_too);
     let mask = |id, title, help| edit(id, title, help).param(layer());
     r.register_when(
         mask("tyrian.add_mask", "Add layer mask", "Adds a mask to a layer or a group. Black paint on it hides, white shows again"),
@@ -259,10 +279,6 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
 fn register_places(r: &mut Commands<Layers>) {
     let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
     let point = |name, help| ParamSpec::required(name, ParamKind::Float { min: None, max: None }, help);
-    let sampling = || {
-        let help = "How its pixels are made: cubic (sharp), linear (soft) or nearest (hard pixels). It counts for all changes so far";
-        ParamSpec::optional("sampling", ParamKind::Text, Value::Text("cubic".into()), help).choices(SAMPLINGS)
-    };
     let around = |c: CommandSpec| {
         c.param(point("x", "The point that stays in place: canvas pixels from the left"))
             .param(point("y", "The point that stays in place: canvas pixels from the top"))
@@ -307,20 +323,10 @@ fn register_places(r: &mut Commands<Layers>) {
     r.register_when(
         edit("tyrian.flip_layer", "Flip layer", "Mirrors a layer and its mask, or everything in a group")
             .param(layer())
-            .param(
-                ParamSpec::required("direction", ParamKind::Text, "What changes sides: horizontal (left and right) or vertical")
-                    .choices(DIRECTIONS),
-            )
+            .param(direction())
             .param(point("at", "Where the mirror is: canvas pixels from the left, or from the top for vertical")),
         has_layers,
-        |l, a| {
-            let horizontal = match a.text("direction") {
-                "horizontal" => true,
-                "vertical" => false,
-                other => return Err(format!("no direction `{other}`; there are horizontal and vertical")),
-            };
-            l.transform(a.int("layer"), Change::flip(horizontal, a.float("at")))
-        },
+        |l, a| l.transform(a.int("layer"), Change::flip(is_horizontal(a)?, a.float("at"))),
     );
     r.register_when(
         edit(
@@ -332,6 +338,103 @@ fn register_places(r: &mut Commands<Layers>) {
         has_layers,
         |l, a| l.transform(a.int("layer"), Change::Reset),
     );
+}
+
+/// The commands that change the whole image: the canvas and everything on it.
+fn register_image(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
+    // Only looks into the file while the engine has not read it, as when a saved document opens.
+    let size = {
+        let images = images.clone();
+        move |l: &Layers| l.size(|path| images.size(path).map(|(w, h)| [w, h]))
+    };
+    let whole = |name, help| ParamSpec::required(name, ParamKind::Int { min: None, max: None }, help);
+    let side = |name, help| ParamSpec::required(name, ParamKind::Int { min: Some(1), max: None }, help);
+    let look = size.clone();
+    r.register(
+        edit(CROP, "Crop image", "Cuts the canvas to a rectangle. What is cut off is kept, and shows again on a larger canvas")
+            .param(whole("x", "Its left edge: canvas pixels from the left"))
+            .param(whole("y", "Its top edge: canvas pixels from the top"))
+            .param(side("width", "Pixels across"))
+            .param(side("height", "Pixels down")),
+        move |l, a| {
+            let at = [a.int("x"), a.int("y")];
+            let to = [a.int("width"), a.int("height")];
+            let had = look(l)?;
+            // It may reach past the canvas, but not miss it.
+            if (0..2).any(|i| at[i] >= i64::from(had[i]) || at[i].saturating_add(to[i]) <= 0) {
+                return Err(format!("that rectangle is off the canvas, which is {} x {}", had[0], had[1]));
+            }
+            l.change_image(to.map(|v| v as f64), Change::Move(at.map(|v| -v)))
+        },
+    );
+    let look = size.clone();
+    let anchor = "What of the picture stays in place: center, top, bottom, left, right, or a corner such as top-left";
+    r.register(
+        edit("tyrian.resize_canvas", "Canvas size", "Adds space around the picture or cuts it off. Nothing is scaled")
+            .param(side("width", "Pixels across"))
+            .param(side("height", "Pixels down"))
+            .param(ParamSpec::optional("anchor", ParamKind::Text, Value::Text("center".into()), anchor).choices(ANCHORS)),
+        move |l, a| {
+            let wanted = a.text("anchor");
+            let (_, _, halves) = SIDES.iter().find(|(name, ..)| *name == wanted).ok_or_else(|| {
+                let names: Vec<_> = SIDES.iter().map(|(name, ..)| *name).collect();
+                format!("no anchor `{wanted}`; there are {}", names.join(", "))
+            })?;
+            let (had, to) = (look(l)?, [a.int("width"), a.int("height")]);
+            let by = [0, 1].map(|i| (to[i].saturating_sub(i64::from(had[i])).saturating_mul(halves[i])).div_euclid(2));
+            l.change_image(to.map(|v| v as f64), Change::Move(by))
+        },
+    );
+    let look = size.clone();
+    let either = |name, help| ParamSpec::optional(name, ParamKind::Int { min: Some(0), max: None }, Value::Int(0), help);
+    r.register(
+        edit("tyrian.resize_image", "Image size", "Makes the canvas and everything on it larger or smaller")
+            .param(either("width", "Pixels across; 0 to follow the height and keep the proportions"))
+            .param(either("height", "Pixels down; 0 to follow the width and keep the proportions"))
+            .param(sampling()),
+        move |l, a| {
+            let had = look(l)?.map(f64::from);
+            let follow = |by: f64, i: usize| (had[i] * by).round().max(1.0);
+            let to = match [a.int("width") as f64, a.int("height") as f64] {
+                [0.0, 0.0] => return Err("give a width, a height or both".into()),
+                [w, 0.0] => [w, follow(w / had[0], 1)],
+                [0.0, h] => [follow(h / had[1], 0), h],
+                both => both,
+            };
+            l.change_image(to, Change::scale([to[0] / had[0], to[1] / had[1]], [0.0, 0.0], sampling_of(a)?))
+        },
+    );
+    let look = size.clone();
+    r.register(
+        edit("tyrian.rotate_image", "Rotate image", "Turns everything, on a canvas that just holds it")
+            .param(ParamSpec::required("degrees", ParamKind::Float { min: None, max: None }, "Clockwise; negative for the other way"))
+            .param(sampling()),
+        move |l, a| {
+            let (change, to) = Change::rotate_canvas(look(l)?, a.float("degrees"), sampling_of(a)?);
+            l.change_image(to, change)
+        },
+    );
+    r.register(edit("tyrian.flip_image", "Flip image", "Mirrors everything").param(direction()), move |l, a| {
+        let (had, horizontal) = (size(l)?.map(f64::from), is_horizontal(a)?);
+        l.change_image(had, Change::flip(horizontal, had[usize::from(!horizontal)] / 2.0))
+    });
+}
+
+fn sampling() -> ParamSpec {
+    let help = "How its pixels are made: cubic (sharp), linear (soft) or nearest (hard pixels). It counts for all changes so far";
+    ParamSpec::optional("sampling", ParamKind::Text, Value::Text("cubic".into()), help).choices(SAMPLINGS)
+}
+
+fn direction() -> ParamSpec {
+    ParamSpec::required("direction", ParamKind::Text, "What changes sides: horizontal (left and right) or vertical").choices(DIRECTIONS)
+}
+
+fn is_horizontal(a: &Args) -> Result<bool, String> {
+    match a.text("direction") {
+        "horizontal" => Ok(true),
+        "vertical" => Ok(false),
+        other => Err(format!("no direction `{other}`; there are horizontal and vertical")),
+    }
 }
 
 fn sampling_of(a: &Args) -> Result<Sampling, String> {
