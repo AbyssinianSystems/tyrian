@@ -6,7 +6,8 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
-use abyss_hadal_app::link;
+use abyss_hadal_app::panel::{Control, Row, Shows};
+use abyss_hadal_app::{Panel, Peek, link, link_and_peek};
 use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Job, Shell, Thumbnail, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec, ImagePort};
 use abyss_hadal_port_image_host::ImageHost;
@@ -78,11 +79,30 @@ fn images() -> Arc<ImageHost> {
     Arc::new(ImageHost::new(move || Ok(launch())))
 }
 
-fn shell() -> (Shell, Arc<Watch>) {
+/// The shell, and Tyrian's own documents, which the shell cannot read.
+struct Suite {
+    shell: Shell,
+    docs: Peek<Layers>,
+}
+
+impl std::ops::Deref for Suite {
+    type Target = Shell;
+    fn deref(&self) -> &Shell {
+        &self.shell
+    }
+}
+
+impl std::ops::DerefMut for Suite {
+    fn deref_mut(&mut self) -> &mut Shell {
+        &mut self.shell
+    }
+}
+
+fn shell() -> (Suite, Arc<Watch>) {
     shell_with(Config::default())
 }
 
-fn shell_with(config: Config) -> (Shell, Arc<Watch>) {
+fn shell_with(config: Config) -> (Suite, Arc<Watch>) {
     let watch = Arc::new(Watch::default());
     let seen = watch.clone();
     let launch = EngineLaunch::Custom(Arc::new(move || {
@@ -92,9 +112,10 @@ fn shell_with(config: Config) -> (Shell, Arc<Watch>) {
             Box::new(Watched(Adapter::new(false, fake_major), seen.clone())) as Box<dyn Handler<RasterPort>>
         }))
     }));
-    let (s, warning) = Shell::new(config, vec![link(Tyrian::new(launch, images()))]);
+    let (app, docs) = link_and_peek(Tyrian::new(launch, images()));
+    let (shell, warning) = Shell::new(config, vec![app]);
     assert_eq!(warning, None);
-    (s, watch)
+    (Suite { shell, docs }, watch)
 }
 
 /// A 16-bit picture with soft alpha, bigger than one tile each way.
@@ -118,44 +139,44 @@ fn text(v: impl Into<String>) -> Value {
 fn cmd(id: &str, args: &[(&str, Value)]) -> Invocation {
     args.iter().fold(Invocation::new(id), |i, (k, v)| i.arg(k, v.clone()))
 }
-fn run(s: &mut Shell, id: &str, args: &[(&str, Value)]) -> String {
+fn run(s: &mut Suite, id: &str, args: &[(&str, Value)]) -> String {
     s.run(&cmd(id, args)).unwrap_or_else(|e| panic!("{id}: {e}"))
 }
-fn open(s: &mut Shell, path: &Path) {
+fn open(s: &mut Suite, path: &Path) {
     run(s, "file.open", &[("path", text(path.to_str().unwrap()))]);
 }
-fn layers(s: &Shell) -> &Layers {
-    s.active_doc().unwrap().state_as::<Layers>().expect("a Tyrian document")
+fn layers(s: &Suite) -> Layers {
+    Layers::clone(&s.docs.state(s.shell.docs().active_id().unwrap()).expect("a Tyrian document"))
 }
-fn ids(s: &Shell) -> Vec<u64> {
+fn ids(s: &Suite) -> Vec<u64> {
     layers(s).entries().iter().map(|e| e.layer.id.0).collect()
 }
 
 /// Top to bottom: each layer's id and how many groups it is in.
-fn rows(s: &Shell) -> Vec<(u64, usize)> {
+fn rows(s: &Suite) -> Vec<(u64, usize)> {
     layers(s).rows().iter().map(|r| (r.entry.layer.id.0, r.depth)).collect()
 }
 
-fn shown(s: &Shell) -> Vec<[u8; 4]> {
+fn shown(s: &Suite) -> Vec<[u8; 4]> {
     let image = s.active_doc().unwrap().image().expect("pixels");
     assert_eq!(image.size(), [f64::from(W), f64::from(H)]);
     (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| image.pyramid.pixel(0, x.into(), y.into())).collect()
 }
 
 /// The canvas is what the reference makes of the document's layers, within one step of 255.
-fn check(s: &Shell, what: &str) {
+fn check(s: &Suite, what: &str) {
     let got: Vec<_> = shown(s).into_iter().map(|px| px.map(f64::from)).collect();
     compare(s, what, &got, 255.0);
 }
 
 /// `got` holds the picture's pixels, with samples from 0 to `max`. Each may be one step off.
-fn compare(s: &Shell, what: &str, got: &[[f64; 4]], max: f64) {
+fn compare(s: &Suite, what: &str, got: &[[f64; 4]], max: f64) {
     compare_masked(s, what, got, max, &[]);
 }
 
 /// As [`compare`], for a document with strokes on its masks: `masks` has a layer's id, and what its mask
 /// shows of each of the picture's pixels, from 0 to 1.
-fn compare_masked(s: &Shell, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u64, &[f64])]) {
+fn compare_masked(s: &Suite, what: &str, got: &[[f64; 4]], max: f64, masks: &[(u64, &[f64])]) {
     let spec = DocSpec { width: W, height: H, depth: Depth::U16, color_space: ColorSpace::Srgb };
     let mut tiles = Tiles::default();
     for ty in 0..H.div_ceil(TILE) {
@@ -225,22 +246,22 @@ fn every_edit_shows_what_the_reference_shows_and_undoes() {
     open(&mut s, &picture(d.path()));
     assert_eq!((s.active_doc().unwrap().app(), ids(&s)), ("tyrian", vec![1]));
     check(&s, "opened");
-    let mut states = vec![(layers(&s).clone(), shown(&s))];
+    let mut states = vec![(layers(&s), shown(&s))];
     for edit in edits() {
         s.run(&edit).unwrap_or_else(|e| panic!("{}: {e}", edit.id));
         check(&s, &edit.id);
-        states.push((layers(&s).clone(), shown(&s)));
+        states.push((layers(&s), shown(&s)));
     }
     assert_eq!(rows(&s), [(2, 0), (6, 0), (5, 1), (1, 1), (7, 1), (3, 0)]);
     assert_eq!(layers(&s).entry(5).unwrap().name, "Tint");
     let end = states.len() - 1;
     for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
         run(&mut s, "history.undo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "undo to {n}");
     }
     for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
         run(&mut s, "history.redo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n} of {end}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "redo to {n} of {end}");
     }
 }
 
@@ -270,7 +291,7 @@ fn selecting_a_layer_is_not_an_edit() {
     let d = tempfile::tempdir().unwrap();
     let (mut s, watch) = shell();
     open(&mut s, &picture(d.path()));
-    let selected = |s: &Shell| layers(s).selected().map(|e| e.layer.id.0);
+    let selected = |s: &Suite| layers(s).selected().map(|e| e.layer.id.0);
     assert_eq!(selected(&s), Some(1));
     run(&mut s, "tyrian.add_layer", &[]);
     watch.take();
@@ -316,7 +337,7 @@ fn the_layer_to_delete_is_picked_by_name() {
 }
 
 /// The list a command's form offers for a parameter, and the value that is picked in it.
-fn offered(s: &Shell, id: &str, param: &str) -> (Vec<(Value, String)>, Option<Value>) {
+fn offered(s: &Suite, id: &str, param: &str) -> (Vec<(Value, String)>, Option<Value>) {
     let spec = s.registry().spec(id).unwrap().params.iter().find(|p| p.name == param).unwrap();
     let choices = s.choices(spec.choices.unwrap_or_else(|| panic!("{id} has no list for {param}")));
     (choices.list.into_iter().map(|c| (c.value, c.label)).collect(), spec.default.clone().or(choices.picked))
@@ -446,7 +467,7 @@ fn only_what_changed_is_sent() {
     assert_eq!(watch.count("close"), 1);
 }
 
-fn health(s: &Shell) -> EngineHealth {
+fn health(s: &Suite) -> EngineHealth {
     s.engines().into_iter().find(|e| e.port == "raster").unwrap().health
 }
 
@@ -470,13 +491,13 @@ fn an_adapter_that_does_not_come_back_costs_only_the_edit() {
     let (mut s, watch) = shell();
     open(&mut s, &picture(d.path()));
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C080"))]);
-    let before = layers(&s).clone();
+    let before = layers(&s);
     *watch.hang.lock().unwrap() = Some("delta");
     watch.broken.store(true, Ordering::SeqCst);
     let blend = cmd("tyrian.set_layer_blend", &[("layer", Value::Int(2)), ("mode", text("screen"))]);
     let e = s.run(&blend).unwrap_err().to_string();
     assert!(e.contains("restarts exhausted"), "{e}");
-    assert_eq!((health(&s).state, layers(&s)), (EngineState::Down, &before));
+    assert_eq!((health(&s).state, layers(&s)), (EngineState::Down, before));
     // Mended: the next command starts a new one, which gets the document without reading the file.
     std::fs::remove_file(d.path().join("in.png")).unwrap();
     watch.broken.store(false, Ordering::SeqCst);
@@ -491,7 +512,7 @@ fn it_follows_the_device_setting() {
     let (mut s, _) = shell();
     assert_eq!(s.device().choice(), &DeviceChoice::CPU);
     open(&mut s, &picture(d.path()));
-    let device = |s: &Shell| health(s).device.unwrap();
+    let device = |s: &Suite| health(s).device.unwrap();
     assert_eq!((device(&s).device.id.as_str(), device(&s).fell_back), ("cpu:0", None));
     run(&mut s, "device.use", &[("device", text("gpu:dead:beef:0")), ("save", Value::Bool(false))]);
     let why = device(&s).fell_back.expect("this machine has no such card");
@@ -506,7 +527,7 @@ fn refused_edits_say_why_and_change_nothing() {
     let d = tempfile::tempdir().unwrap();
     let (mut s, _) = shell();
     open(&mut s, &picture(d.path()));
-    let before = layers(&s).clone();
+    let before = layers(&s);
     for (edit, why) in [
         (cmd("tyrian.remove_layer", &[("layer", Value::Int(7))]), "no layer 7"),
         (cmd("tyrian.set_layer_clip", &[("layer", Value::Int(1)), ("clip", Value::Bool(true))]), "needs a layer below it"),
@@ -517,7 +538,7 @@ fn refused_edits_say_why_and_change_nothing() {
         let e = s.run(&edit).unwrap_err().to_string();
         assert!(e.contains(why), "{}: {e}", edit.id);
     }
-    assert_eq!(layers(&s), &before);
+    assert_eq!(layers(&s), before);
     assert!(s.history().0.is_empty());
 }
 
@@ -563,7 +584,7 @@ fn a_file_that_cannot_open_does_not_stay_open() {
 }
 
 /// Runs the export and reads the file back.
-fn export(s: &mut Shell, path: &Path) -> abyss_hadal_port_image_host::ImageData {
+fn export(s: &mut Suite, path: &Path) -> abyss_hadal_port_image_host::ImageData {
     let said = run(s, "file.export", &[("path", text(path.to_str().unwrap()))]);
     assert!(said.starts_with("Exported "), "{said}");
     images().read(path).unwrap()
@@ -614,7 +635,7 @@ fn an_export_keeps_the_depth_the_colours_and_every_edit() {
 fn an_export_that_would_lose_something_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let out = d.path().join("out.png");
-    let refused = |s: &mut Shell, to: &Path| s.run(&cmd("file.export", &[("path", text(to.to_str().unwrap()))])).unwrap_err().to_string();
+    let refused = |s: &mut Suite, to: &Path| s.run(&cmd("file.export", &[("path", text(to.to_str().unwrap()))])).unwrap_err().to_string();
     let (mut s, _) = shell();
     open(&mut s, &picture(d.path()));
     let e = refused(&mut s, &d.path().join("out.jpg"));
@@ -707,7 +728,7 @@ fn stroke(layer: u64, brush: &str, points: &[Point]) -> Invocation {
 const RED: &str = "size=30 hardness=1 color=1,0,0";
 
 /// Does what the window does with the jobs of a stroke.
-fn finish(s: &mut Shell, mut jobs: Vec<Job>) -> Result<(), String> {
+fn finish(s: &mut Suite, mut jobs: Vec<Job>) -> Result<(), String> {
     let mut done = Ok(());
     while let Some(job) = jobs.pop() {
         let (r, more) = s.finish(job.run());
@@ -717,7 +738,7 @@ fn finish(s: &mut Shell, mut jobs: Vec<Job>) -> Result<(), String> {
     done
 }
 
-fn pixel(s: &Shell, x: u32, y: u32) -> [u8; 4] {
+fn pixel(s: &Suite, x: u32, y: u32) -> [u8; 4] {
     s.active_doc().unwrap().image().unwrap().pyramid.pixel(0, x.into(), y.into())
 }
 
@@ -764,13 +785,96 @@ fn a_stroke_on_the_canvas_is_the_same_as_its_command() {
     assert!(shown(&other) == shown(&s));
 }
 
+/// The rows of the Layers panel, and the commands of all its controls. One that is off counts too if `off`.
+fn panel(s: &Suite, off: bool) -> (Vec<Row>, Vec<Invocation>) {
+    fn read(c: &Control, off: bool, rows: &mut Vec<Row>, run: &mut Vec<Invocation>) {
+        match &c.shows {
+            Shows::Text { .. } => {}
+            Shows::Buttons { buttons } => run.extend(buttons.iter().filter(|b| b.on || off).map(|b| b.run.clone())),
+            Shows::Row { controls } => controls.iter().for_each(|c| read(c, off, rows, run)),
+            Shows::Pick { options, fill, .. } => run.extend(options.iter().map(|o| fill.with(o.value.clone()))),
+            Shows::Slider { fill, on, .. } => run.extend((*on || off).then(|| fill.with(Value::Float(0.5)))),
+            Shows::List(list) => {
+                for r in &list.rows {
+                    run.extend(r.select.iter().chain(r.visible.as_ref().map(|v| &v.run)).cloned());
+                    run.extend(r.pictures.iter().filter_map(|p| p.pick.clone()));
+                    run.extend(r.rename.iter().map(|f| f.with(text("New"))));
+                    // To the bottom of the document, which every row can.
+                    let mut moves = r.moves.clone().unwrap();
+                    moves.args.extend(list.bottom.clone().unwrap());
+                    run.push(moves);
+                }
+                rows.extend(list.rows.clone());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let (mut rows, mut run) = (vec![], vec![]);
+    let panel = s.active_doc().unwrap().panel(Panel::LAYERS).unwrap();
+    panel.controls.iter().for_each(|c| read(c, off, &mut rows, &mut run));
+    (rows, run)
+}
+
+#[test]
+fn every_command_in_the_layers_panel_runs() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    for (id, args) in [
+        ("tyrian.add_layer", &[][..]),
+        ("tyrian.add_mask", &[("layer", Value::Int(2))]),
+        ("tyrian.add_group", &[]),
+        ("tyrian.add_fill_layer", &[("color", text("#3080C0")), ("group", Value::Int(3))]),
+    ] {
+        run(&mut s, id, args);
+    }
+    for selected in 1..5 {
+        run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(selected))]);
+        let (rows, all) = panel(&s, false);
+        assert_eq!(rows.iter().filter(|r| r.selected).map(|r| r.id as i64).collect::<Vec<_>>(), [selected]);
+        assert!(all.len() > 20, "{all:?}");
+        for inv in all {
+            let edits = s.history().0.len();
+            s.run(&inv).unwrap_or_else(|e| panic!("{inv:?}: {e}"));
+            if s.history().0.len() > edits {
+                run(&mut s, "history.undo", &[]);
+            }
+            run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(selected))]);
+        }
+    }
+    for id in [1, 2, 3] {
+        run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(id))]);
+    }
+    let (rows, all) = panel(&s, true);
+    assert!(rows.is_empty() && all.iter().all(|i| s.registry().spec(&i.id).is_some()), "without layers its tooltips name commands");
+    assert_eq!(panel(&s, false).1, [cmd("tyrian.add_layer", &[]), cmd("tyrian.add_group", &[])]);
+}
+
+#[test]
+fn the_layers_panel_says_what_is_in_the_document() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    edits().iter().for_each(|e| drop(s.run(e).unwrap()));
+    let (rows, _) = panel(&s, false);
+    assert_eq!(rows.iter().map(|r| (r.id, r.depth as usize)).collect::<Vec<_>>(), self::rows(&s));
+    for r in &rows {
+        let l = layers(&s);
+        let e = l.entry(r.id).unwrap();
+        assert_eq!((&r.name, r.bottom.is_some(), r.pictures.len() == 2), (&e.name, e.is_group(), e.has_mask()));
+        assert_eq!(r.visible.as_ref().unwrap().on, e.layer.visible);
+        assert_eq!(r.notes.contains(&"Clipped".to_string()), e.layer.clip, "{:?}", r.notes);
+    }
+    assert_eq!(s.active_doc().unwrap().shown().summary, format!("layers={}", rows.len()));
+}
+
 /// What the Layers panel shows of a layer, or of its mask.
-fn thumbnail(s: &Shell, layer: u64, mask: bool) -> Option<&Thumbnail> {
+fn thumbnail(s: &Suite, layer: u64, mask: bool) -> Option<&Thumbnail> {
     s.active_doc().unwrap().thumbnail(Target { layer, mask: mask.then_some(0) })
 }
 
 /// The thumbnail's pixel over canvas pixel (x, y).
-fn seen(s: &Shell, layer: u64, mask: bool, x: u32, y: u32) -> [u8; 4] {
+fn seen(s: &Suite, layer: u64, mask: bool, x: u32, y: u32) -> [u8; 4] {
     let t = thumbnail(s, layer, mask).unwrap_or_else(|| panic!("layer {layer} has a thumbnail (mask: {mask})"));
     let (w, h) = t.size();
     assert_eq!((w, h), (64, 58), "the canvas's shape");
@@ -846,7 +950,7 @@ fn a_mask_has_a_thumbnail_too() {
     assert_eq!(thumbnail(&s, 1, true), None);
     run(&mut s, "tyrian.add_mask", &layer);
     let pixels = thumbnail(&s, 1, false).unwrap().clone();
-    let at = |s: &Shell| [seen(s, 1, true, 250, 50), seen(s, 1, true, 250, 150)];
+    let at = |s: &Suite| [seen(s, 1, true, 250, 50), seen(s, 1, true, 250, 150)];
     let (black, white) = ([0, 0, 0, 255], [255; 4]);
     assert_eq!(at(&s), [white, white]);
     s.run(&on_mask(1, "size=30 hardness=1 color=0,0,0", &points(9, 50.0))).unwrap();
@@ -993,7 +1097,7 @@ fn a_layer_that_takes_no_strokes_says_why() {
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0")), ("name", text("Sky"))]);
     run(&mut s, "tyrian.add_group", &[("name", text("Set"))]);
     run(&mut s, "tyrian.add_layer", &[("group", Value::Int(3))]);
-    let before = (layers(&s).clone(), shown(&s));
+    let before = (layers(&s), shown(&s));
     let at = points(2, 9.0);
     for (layer, why) in [(2, "layer 2 (`Sky`) is a fill layer"), (3, "layer 3 (`Set`) is a group"), (9, "no layer 9")] {
         let e = s.run(&stroke(layer, RED, &at)).unwrap_err().to_string();
@@ -1005,7 +1109,7 @@ fn a_layer_that_takes_no_strokes_says_why() {
     }
     assert!(s.run(&on_mask(1, RED, &at)).unwrap_err().to_string().contains("layer 1 (`Background`) has no mask 0"));
     run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(4))]);
-    assert!((layers(&s).clone(), shown(&s)) == before);
+    assert!((layers(&s), shown(&s)) == before);
     run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(3)), ("visible", Value::Bool(false))]);
     assert!(s.begin_stroke(at[0], 0).unwrap_err().contains("layer 3 (`Set`) is hidden"));
 }
@@ -1030,7 +1134,7 @@ fn brushes_paint_with_the_pictures_they_name() {
     tip(&large, 1025);
     let dab = [Point::new(100.0, 100.0, 0.0), Point::new(100.1, 100.0, 1.0)];
     let mut brush = brush_model::text::read_brush("size=80 color=1,0,0").unwrap();
-    let mut paint = |s: &mut Shell, path: &Path| {
+    let mut paint = |s: &mut Suite, path: &Path| {
         brush.tip = Some(path.to_str().unwrap().into());
         s.run(&stroke(3, &brush_model::text::write_brush(&brush), &dab)).map_err(|e| e.to_string())
     };
@@ -1099,13 +1203,13 @@ fn masks_show_what_the_reference_shows_and_undo() {
     let layer = |id: &str, l: i64| cmd(id, &[("layer", Value::Int(l))]);
     let enabled = |on| cmd("tyrian.set_mask_enabled", &[("layer", Value::Int(1)), ("enabled", Value::Bool(on))]);
     let mut masks: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
-    let mut states = vec![(layers(&s).clone(), shown(&s))];
-    let mut step = |s: &mut Shell, what: &str, edit: Invocation, masks: &BTreeMap<u64, Vec<f64>>| {
+    let mut states = vec![(layers(&s), shown(&s))];
+    let mut step = |s: &mut Suite, what: &str, edit: Invocation, masks: &BTreeMap<u64, Vec<f64>>| {
         s.run(&edit).unwrap_or_else(|e| panic!("{what}: {e}"));
         let got: Vec<_> = shown(s).into_iter().map(|px| px.map(f64::from)).collect();
         let list: Vec<_> = masks.iter().map(|(id, m)| (*id, &m[..])).collect();
         compare_masked(s, what, &got, 255.0, &list);
-        states.push((layers(s).clone(), shown(s)));
+        states.push((layers(s), shown(s)));
     };
 
     // On a layer of pixels, a fill layer and a group.
@@ -1143,11 +1247,11 @@ fn masks_show_what_the_reference_shows_and_undo() {
     watch.take();
     for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
         run(&mut s, "history.undo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "undo to {n}");
     }
     for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
         run(&mut s, "history.redo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "redo to {n}");
     }
     assert_eq!(watch.count("begin"), 0, "nothing is painted again");
 
@@ -1167,9 +1271,9 @@ fn the_pointer_paints_on_the_mask_that_is_picked() {
     let d = tempfile::tempdir().unwrap();
     let (mut s, watch) = shell();
     open(&mut s, &picture(d.path()));
-    let picked = |s: &Shell| (layers(s).selected().unwrap().layer.id.0, layers(s).is_on_mask());
+    let picked = |s: &Suite| (layers(s).selected().unwrap().layer.id.0, layers(s).is_on_mask());
     let select =
-        |s: &mut Shell, layer, mask| s.run(&cmd("tyrian.select_layer", &[("layer", Value::Int(layer)), ("mask", Value::Bool(mask))]));
+        |s: &mut Suite, layer, mask| s.run(&cmd("tyrian.select_layer", &[("layer", Value::Int(layer)), ("mask", Value::Bool(mask))]));
     assert!(select(&mut s, 1, true).unwrap_err().to_string().contains("layer 1 (`Background`) has no mask"));
     run(&mut s, "tyrian.add_mask", &[("layer", Value::Int(1))]);
     assert_eq!(picked(&s), (1, true));
@@ -1178,7 +1282,7 @@ fn the_pointer_paints_on_the_mask_that_is_picked() {
     run(&mut s, "brush.use", &[("brush", text("size=30 hardness=1 color=1,1,1"))]);
     watch.take();
     let all = points(20, 50.0);
-    let draw = |s: &mut Shell| {
+    let draw = |s: &mut Suite| {
         let jobs = s.begin_stroke(all[0], 3).unwrap();
         finish(s, jobs).unwrap();
         let jobs = s.add_to_stroke(&all[1..]);
@@ -1231,7 +1335,7 @@ fn mask_edits_that_make_no_sense_say_why() {
         assert!(s.run(&cmd(id, &one)).unwrap_err().to_string().contains("has no mask"), "{id}");
     }
     run(&mut s, "tyrian.add_mask", &one);
-    let before = layers(&s).clone();
+    let before = layers(&s);
     for (edit, why) in [
         (cmd("tyrian.add_mask", &one), "has a mask already"),
         (cmd("tyrian.add_mask", &[("layer", Value::Int(7))]), "no layer 7"),
@@ -1241,7 +1345,7 @@ fn mask_edits_that_make_no_sense_say_why() {
         let e = s.run(&edit).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     }
-    assert_eq!((layers(&s), s.history().0.len()), (&before, 1));
+    assert_eq!((layers(&s), s.history().0.len()), (before, 1));
 }
 
 #[test]
@@ -1282,7 +1386,7 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     let (mut s, _) = shell();
     open(&mut s, &picture(d.path()));
     let float = Value::Float;
-    let mut states = vec![(layers(&s).clone(), shown(&s))];
+    let mut states = vec![(layers(&s), shown(&s))];
     let edits = [
         move_by(1, 40, -25),
         around("tyrian.scale_layer", 1, &[("width", float(0.7))]),
@@ -1301,7 +1405,7 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     for edit in edits {
         s.run(&edit).unwrap_or_else(|e| panic!("{}: {e}", edit.id));
         check(&s, &format!("{edit:?}"));
-        states.push((layers(&s).clone(), shown(&s)));
+        states.push((layers(&s), shown(&s)));
     }
     assert!(states.windows(2).filter(|w| w[0].1 == w[1].1).count() <= 2, "only grouping shows nothing");
     // 40, -25 and then -30, 10.
@@ -1309,11 +1413,11 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     assert_eq!((left, layers(&s).entry(1).unwrap().is_transformed()), (Some([10, -15]), false));
     for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
         run(&mut s, "history.undo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "undo to {n}");
     }
     for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
         run(&mut s, "history.redo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "redo to {n}");
     }
 }
 
@@ -1370,7 +1474,7 @@ fn strokes_stay_on_a_layer_that_moves() {
     s.run(&move_by(2, -5, 7)).unwrap();
     s.run(&around("tyrian.rotate_layer", 2, &[("degrees", Value::Float(20.0))])).unwrap();
     s.run(&around("tyrian.scale_layer", 2, &[("width", Value::Float(1.3))])).unwrap();
-    let (state, before) = (layers(&s).clone(), shown(&s));
+    let (state, before) = (layers(&s), shown(&s));
 
     // It is refused while it is turned, by hand and by command, and says what helps.
     let at = points(2, 60.0);
@@ -1402,7 +1506,7 @@ fn a_layer_that_cannot_move_says_why() {
     open(&mut s, &picture(d.path()));
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0")), ("name", text("Sky"))]);
     run(&mut s, "tyrian.add_group", &[("name", text("Set"))]);
-    let before = layers(&s).clone();
+    let before = layers(&s);
     let float = Value::Float;
     let wide = |w: f64, more: &[(&str, Value)]| around("tyrian.scale_layer", 1, &[&[("width", float(w))], more].concat());
     for (edit, why) in [
@@ -1423,7 +1527,7 @@ fn a_layer_that_cannot_move_says_why() {
         let e = s.run(&edit).unwrap_err().to_string();
         assert!(e.contains(why), "{edit:?}: {e}");
     }
-    assert_eq!((layers(&s), s.history().0.len()), (&before, 2));
+    assert_eq!((layers(&s), s.history().0.len()), (before, 2));
     let (samplings, picked) = offered(&s, "tyrian.scale_layer", "sampling");
     assert_eq!((samplings.len(), picked), (3, Some(text("cubic"))));
     assert_eq!(offered(&s, "tyrian.flip_layer", "direction").0.len(), 2);

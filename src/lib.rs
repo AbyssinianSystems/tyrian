@@ -13,6 +13,7 @@ mod kept;
 mod layers;
 mod moving;
 mod painting;
+mod panel;
 mod thumbnails;
 
 pub use commands::{blend_label, blend_modes};
@@ -20,7 +21,7 @@ pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
 
-use abyss_hadal_app::{App, Choices, Commands, Images, Painter, PortEngine};
+use abyss_hadal_app::{App, Choices, Commands, Images, Painter, PortEngine, Shown};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -54,6 +55,10 @@ impl App for Tyrian {
         ID
     }
 
+    fn title(&self) -> Option<&'static str> {
+        Some("Tyrian")
+    }
+
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
         4
@@ -77,6 +82,10 @@ impl App for Tyrian {
 
     fn new_doc(&self, _source: &Path) -> Layers {
         Layers::of_image()
+    }
+
+    fn show(&self, doc: &Layers) -> Shown {
+        panel::show(doc)
     }
 
     fn choices(&self, doc: &Layers, source: &str) -> Choices {
