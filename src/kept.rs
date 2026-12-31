@@ -10,7 +10,7 @@
 
 use crate::layers::{BACKGROUND, Layers};
 use crate::painting::{Moments, Place, Strokes, changes};
-use abyss_hadal_core::Kept;
+use abyss_hadal_app::Kept;
 use abyss_hadal_port_raster::{Depth, LayerId, LayerTiles, Plane, check_tile_position};
 use brush_model::text::{write_brush, write_symmetry};
 use brush_model::{Point, Stroke};

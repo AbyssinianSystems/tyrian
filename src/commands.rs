@@ -5,12 +5,12 @@
 //! needs no selection. `tyrian.select_layer` picks the one a person works on, for the window.
 
 use crate::layers::{Entry, Layers};
-use abyss_hadal_core::{AppCommands, Args, Choice, Choices, CommandError, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
+use abyss_hadal_app::{Args, Choice, Choices, CommandSpec, Commands, Images, Kind, NewFile, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
-use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, Content, MaskStep};
 use design_tokens::Rgba;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpec {
@@ -68,11 +68,8 @@ fn named(layers: &Layers, keep: fn(&Entry) -> bool) -> Vec<Choice> {
 }
 
 /// Without a layer there is none to name.
-fn has_layers(ctx: &Context) -> Result<(), CommandError> {
-    match ctx.active_doc().and_then(|d| d.state_as::<Layers>()) {
-        Some(l) if l.entries().is_empty() => Err(CommandError::Failed("this document has no layers".into())),
-        _ => Ok(()),
-    }
+fn has_layers(l: &Layers) -> Result<(), String> {
+    if l.entries().is_empty() { Err("this document has no layers".into()) } else { Ok(()) }
 }
 
 fn name() -> ParamSpec {
@@ -90,19 +87,8 @@ fn group() -> ParamSpec {
     ParamSpec::optional("group", kind, Value::Int(0), help).choices(GROUPS)
 }
 
-/// Edits the active document, which is one of ours. A refused edit leaves it alone.
-fn change(ctx: &mut Context, f: impl FnOnce(&mut Layers) -> Result<(), String>) -> Result<Effect<Context>, String> {
-    let mut refused = None;
-    let effect = ctx.edit_active(|layers: &mut Layers| {
-        let before = layers.clone();
-        refused = f(layers).err();
-        Box::new(move |layers: &mut Layers| *layers = before)
-    })?;
-    refused.map_or(Ok(effect), Err)
-}
-
 /// A new document starts from a transparent sRGB image, so it opens, saves and recovers like a picture.
-fn new_canvas(ctx: &mut Context, a: &Args, images: Arc<ImageHost>) -> Result<Effect<Context>, String> {
+fn new_canvas(a: &Args, images: Arc<dyn Images>) -> Result<NewFile, String> {
     let side = |name| u32::try_from(a.int(name)).map_err(|_| format!("the {name} is too large"));
     let (width, height) = (side("width")?, side("height")?);
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
@@ -116,27 +102,29 @@ fn new_canvas(ctx: &mut Context, a: &Args, images: Arc<ImageHost>) -> Result<Eff
     let colour = Colour { srgb_intent: Some(0), ..Colour::default() };
     let spec = EncodeSpec { format: EncodeFormat::Png, width, height, depth, channels: Channels::Rgba, colour };
     // The tiles come zeroed, which is transparent.
-    ctx.create(crate::ID, "Untitled", "png", move |path| images.write(path, spec, |_, _, _| Ok(())).map(drop))
+    let make = move |path: &Path| images.write(path, spec, &mut |_, _, _| Ok(())).map(drop);
+    Ok(NewFile { name: "Untitled".into(), make: Box::new(make) })
 }
 
-pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
+pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
     let images = images.clone();
     let side = |name, help| ParamSpec::required(name, ParamKind::Int { min: Some(1), max: None }, help);
-    r.register(
+    r.create(
         CommandSpec::new("tyrian.new", "New canvas", Kind::App)
             .menu("File")
             .param(side("width", "Pixels across"))
             .param(side("height", "Pixels down"))
             .param(ParamSpec::optional("depth", ParamKind::Int { min: Some(8), max: Some(16) }, Value::Int(8), "Bits per channel: 8 or 16"))
             .help("Starts a transparent sRGB document with one empty layer"),
-        move |ctx, a| new_canvas(ctx, a, images.clone()),
+        "png",
+        move |a| new_canvas(a, images.clone()),
     );
-    r.register(edit("tyrian.add_layer", "Add layer", "Adds an empty layer").param(name()).param(above()).param(group()), |ctx, a| {
-        change(ctx, |l| l.add(Content::pixels([0, 0]), a.text("name"), a.int("above"), a.int("group")).map(drop))
+    r.register(edit("tyrian.add_layer", "Add layer", "Adds an empty layer").param(name()).param(above()).param(group()), |l, a| {
+        l.add(Content::pixels([0, 0]), a.text("name"), a.int("above"), a.int("group")).map(drop)
     });
     r.register(
         edit("tyrian.add_group", "Add group", "Adds an empty group for layers").param(name()).param(above()).param(group()),
-        |ctx, a| change(ctx, |l| l.add(Content::Group { isolated: false }, a.text("name"), a.int("above"), a.int("group")).map(drop)),
+        |l, a| l.add(Content::Group { isolated: false }, a.text("name"), a.int("above"), a.int("group")).map(drop),
     );
     r.register(
         edit("tyrian.add_fill_layer", "Add fill layer", "Adds a layer of one colour")
@@ -144,16 +132,16 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .param(name())
             .param(above())
             .param(group()),
-        |ctx, a| {
+        |l, a| {
             let c = Rgba::parse(a.text("color")).ok_or("bad colour")?;
             let fill = Content::Fill([c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0));
-            change(ctx, |l| l.add(fill, a.text("name"), a.int("above"), a.int("group")).map(drop))
+            l.add(fill, a.text("name"), a.int("above"), a.int("group")).map(drop)
         },
     );
     r.register_when(
         edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
         has_layers,
-        |ctx, a| change(ctx, |l| l.remove(a.int("layer"))),
+        |l, a| l.remove(a.int("layer")),
     );
     r.register_when(
         edit("tyrian.move_layer", "Move layer", "Moves a layer up or down, or into or out of a group")
@@ -161,7 +149,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .param(above())
             .param(group()),
         has_layers,
-        |ctx, a| change(ctx, |l| l.reorder(a.int("layer"), a.int("above"), a.int("group"))),
+        |l, a| l.reorder(a.int("layer"), a.int("above"), a.int("group")),
     );
     r.register_when(
         CommandSpec::new("tyrian.select_layer", "Select layer", Kind::View)
@@ -170,15 +158,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .param(ParamSpec::optional("mask", ParamKind::Bool, Value::Bool(false), "Paint on the layer's mask instead of its pixels"))
             .help("Picks the layer to work on in the window. Edits name their layer, so this is not part of the history"),
         has_layers,
-        |ctx, a| {
-            let mut done = Ok(());
-            // Not recorded, so there is nothing to take back.
-            ctx.edit_active(|l: &mut Layers| {
-                done = l.select(a.int("layer"), a.bool("mask"));
-                Box::new(|_| {})
-            })?;
-            done.map(|()| Effect::Done)
-        },
+        |l, a| l.select(a.int("layer"), a.bool("mask")),
     );
     r.register_when(
         edit("tyrian.rename_layer", "Rename layer", "Renames a layer").param(layer()).param(ParamSpec::required(
@@ -187,12 +167,12 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             "Its new name",
         )),
         has_layers,
-        |ctx, a| {
+        |l, a| {
             let name = a.text("name").trim();
             if name.is_empty() {
                 return Err("a layer needs a name".into());
             }
-            change(ctx, |l| l.set(a.int("layer"), |e| e.name = name.into()))
+            l.set(a.int("layer"), |e| e.name = name.into())
         },
     );
     r.register_when(
@@ -202,7 +182,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             "Whether it shows",
         )),
         has_layers,
-        |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.visible = a.bool("visible"))),
+        |l, a| l.set(a.int("layer"), |e| e.layer.visible = a.bool("visible")),
     );
     r.register_when(
         edit("tyrian.set_layer_opacity", "Set layer opacity", "Sets how much of a layer shows").param(layer()).param(ParamSpec::required(
@@ -211,7 +191,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             "0 to 1",
         )),
         has_layers,
-        |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32)),
+        |l, a| l.set(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32),
     );
     r.register_when(
         edit("tyrian.set_layer_blend", "Set blend mode", "Sets how a layer mixes with what is below it").param(layer()).param(
@@ -219,12 +199,10 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
                 .choices(BLEND_MODES),
         ),
         has_layers,
-        |ctx, a| {
+        |l, a| {
             let mut known = Ok(());
-            change(ctx, |l| {
-                l.set(a.int("layer"), |e| known = set_blend(e, a.text("mode")))?;
-                known
-            })
+            l.set(a.int("layer"), |e| known = set_blend(e, a.text("mode")))?;
+            known
         },
     );
     r.register_when(
@@ -232,31 +210,29 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .param(layer())
             .param(ParamSpec::required("clip", ParamKind::Bool, "Whether it is clipped to the layer below")),
         has_layers,
-        |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip"))),
+        |l, a| l.set(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
     );
     let mask = |id, title, help| edit(id, title, help).param(layer());
     r.register_when(
         mask("tyrian.add_mask", "Add layer mask", "Adds a mask to a layer or a group. Black paint on it hides, white shows again"),
         has_layers,
-        |ctx, a| change(ctx, |l| l.add_mask(a.int("layer"))),
+        |l, a| l.add_mask(a.int("layer")),
     );
     r.register_when(
         mask("tyrian.remove_mask", "Delete layer mask", "Deletes a layer's mask, so that the whole layer shows"),
         has_layers,
-        |ctx, a| change(ctx, |l| l.remove_mask(a.int("layer"))),
+        |l, a| l.remove_mask(a.int("layer")),
     );
     r.register_when(
         mask("tyrian.invert_mask", "Invert layer mask", "Shows what a layer's mask hides, and hides what it shows"),
         has_layers,
-        |ctx, a| {
-            change(ctx, |l| {
-                l.set_mask(a.int("layer"), |m| {
-                    for step in &mut m.steps {
-                        if let MaskStep::Shape(s) = step {
-                            s.invert = !s.invert;
-                        }
+        |l, a| {
+            l.set_mask(a.int("layer"), |m| {
+                for step in &mut m.steps {
+                    if let MaskStep::Shape(s) = step {
+                        s.invert = !s.invert;
                     }
-                })
+                }
             })
         },
     );
@@ -268,7 +244,7 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
         )
         .param(ParamSpec::required("enabled", ParamKind::Bool, "Whether it hides anything")),
         has_layers,
-        |ctx, a| change(ctx, |l| l.set_mask(a.int("layer"), |m| m.enabled = a.bool("enabled"))),
+        |l, a| l.set_mask(a.int("layer"), |m| m.enabled = a.bool("enabled")),
     );
 }
 

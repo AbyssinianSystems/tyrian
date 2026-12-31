@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Abyssinian Systems
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Tyrian, the raster editor of Hadal, behind the shell's [`App`] trait (hadal ADR-003).
+//! Tyrian, the raster editor of Hadal, built on hadal's app crate (hadal ADR-062).
 //!
 //! An image file opens as the bottom layer of a document. The document's state is its layers and
 //! groups, their masks, and the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
-//! ([`RasterEngine`]); files are read and written through the image codec port.
+//! ([`RasterEngine`]); files are read and written by Hadal ([`Images`]).
 
 mod commands;
 mod engine;
@@ -19,8 +19,7 @@ pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
 
-use abyss_hadal_core::{App, AppCommands, Choices, DocState, ImageOpener, Painter, PortEngine};
-use abyss_hadal_port_image_host::ImageHost;
+use abyss_hadal_app::{App, Choices, Commands, Images, Painter, PortEngine};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,24 +29,26 @@ pub const ID: &str = "tyrian";
 /// The extension of a saved Tyrian document.
 const DOCUMENT_TYPE: &str = "tyr";
 
-/// The image types the image codec port reads ([`ImageOpener::file_types`] of [`ImageHost`]).
+/// The image types Hadal reads ([`Images::file_types`]).
 const FILE_TYPES: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp"];
 
 pub struct Tyrian {
-    images: Arc<ImageHost>,
+    images: Arc<dyn Images>,
     engine: Option<RasterEngine>,
 }
 
 impl Tyrian {
     /// The raster engine starts with the first document, as `launch` says. `images` reads and
     /// writes the files, and can be the one the shell has.
-    pub fn new(launch: EngineLaunch, images: Arc<ImageHost>) -> Tyrian {
+    pub fn new(launch: EngineLaunch, images: Arc<dyn Images>) -> Tyrian {
         debug_assert_eq!(images.file_types(), FILE_TYPES);
         Tyrian { engine: Some(RasterEngine::new(launch, images.clone())), images }
     }
 }
 
 impl App for Tyrian {
+    type Doc = Layers;
+
     fn id(&self) -> &'static str {
         ID
     }
@@ -57,7 +58,7 @@ impl App for Tyrian {
         3
     }
 
-    fn commands(&self, r: &mut AppCommands<'_>) {
+    fn commands(&self, r: &mut Commands<Layers>) {
         commands::register(r, &self.images);
     }
 
@@ -73,19 +74,19 @@ impl App for Tyrian {
         Some(engine::EXPORT_TYPE)
     }
 
-    fn new_doc(&self, _source: &Path) -> Box<dyn DocState> {
-        Box::new(Layers::of_image())
+    fn new_doc(&self, _source: &Path) -> Layers {
+        Layers::of_image()
     }
 
-    fn choices(&self, doc: &dyn DocState, source: &str) -> Choices {
-        doc.as_any().downcast_ref().map(|layers| commands::choices(layers, source)).unwrap_or_default()
+    fn choices(&self, doc: &Layers, source: &str) -> Choices {
+        commands::choices(doc, source)
     }
 
-    fn painter(&self) -> Option<&dyn Painter> {
+    fn painter(&self) -> Option<&dyn Painter<Layers>> {
         Some(self)
     }
 
-    fn engines(&mut self) -> Vec<Box<dyn PortEngine>> {
-        self.engine.take().map(|e| Box::new(e) as Box<dyn PortEngine>).into_iter().collect()
+    fn engines(&mut self) -> Vec<Box<dyn PortEngine<Layers>>> {
+        self.engine.take().map(|e| Box::new(e) as Box<dyn PortEngine<Layers>>).into_iter().collect()
     }
 }

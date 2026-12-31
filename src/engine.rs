@@ -14,11 +14,11 @@ use crate::kept;
 use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
 use crate::painting::{Moments, Pictures, Place, Strokes, changes, for_mask};
 use crate::thumbnails::{Subject, picture};
-use abyss_hadal_core::{
-    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, Kept, LiveStroke, PortEngine, Pyramid, Thumbnail, Thumbnails,
+use abyss_hadal_app::{
+    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
+    Thumbnail, Thumbnails,
 };
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
-use abyss_hadal_port_image_host::{ImageData, ImageHost};
 use abyss_hadal_port_raster::{
     ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, LayerTiles, Plane, RasterClient, RasterDoc, RasterPort, Rect, TILE,
     tile_grid, tiles_under,
@@ -113,7 +113,7 @@ struct Open {
 /// ADR-005).
 pub struct RasterEngine {
     launch: EngineLaunch,
-    images: Arc<ImageHost>,
+    images: Arc<dyn Images>,
     running: Option<Running>,
     docs: BTreeMap<DocId, Held>,
     pictures: Pictures,
@@ -127,7 +127,7 @@ pub struct RasterEngine {
 }
 
 impl RasterEngine {
-    pub fn new(launch: EngineLaunch, images: Arc<ImageHost>) -> RasterEngine {
+    pub fn new(launch: EngineLaunch, images: Arc<dyn Images>) -> RasterEngine {
         RasterEngine {
             launch,
             images,
@@ -210,7 +210,7 @@ impl RasterEngine {
 
     /// Brings the engine's copy of a document to `want` with `live` on it, and hands the canvas what
     /// changed.
-    fn update(&mut self, docs: &mut EngineDocs, id: DocId, want: &Layers, live: Option<&LiveStroke>) -> Result<(), String> {
+    fn update(&mut self, docs: &mut EngineDocs<Layers>, id: DocId, want: &Layers, live: Option<&LiveStroke>) -> Result<(), String> {
         self.running()?;
         let Running { rt, client } = self.running.as_ref().expect("running");
         let held = self.docs.get_mut(&id).expect("read before");
@@ -221,7 +221,7 @@ impl RasterEngine {
             held.doc = Some(block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?);
             held.stale.extend(tiles_under(size, 0, &[[0, 0, size.0, size.1]]));
         }
-        let mut hand = Hand { rt, client, images: &self.images, pictures: &mut self.pictures };
+        let mut hand = Hand { rt, client, images: &*self.images, pictures: &mut self.pictures };
         let deltas = deltas(held.doc.as_ref().expect("just set").graph(), &graph);
         // The document takes no other edit while a stroke is open.
         let goes_on = |o: &Open| live.is_some_and(|l| l.id == o.id) && deltas.is_empty() && held.has_painted(want);
@@ -371,7 +371,7 @@ impl Held {
 struct Hand<'a> {
     rt: &'a SharedRuntime,
     client: &'a RasterClient,
-    images: &'a ImageHost,
+    images: &'a dyn Images,
     pictures: &'a mut Pictures,
 }
 
@@ -485,12 +485,12 @@ impl Hand<'_> {
     }
 }
 
-impl PortEngine for RasterEngine {
+impl PortEngine<Layers> for RasterEngine {
     fn port(&self) -> &'static str {
         RasterPort::NAME
     }
 
-    fn sync(&mut self, docs: &mut EngineDocs) -> Result<(), String> {
+    fn sync(&mut self, docs: &mut EngineDocs<Layers>) -> Result<(), String> {
         self.drop_if_ended();
         if self.running.is_some() {
             // Moves to a device chosen since.
@@ -508,9 +508,9 @@ impl PortEngine for RasterEngine {
         }
         let wanted: Vec<_> = docs
             .iter()
-            .filter_map(|d| {
-                let kept = d.kept(RasterPort::NAME).filter(|_| !self.docs.contains_key(&d.id()));
-                Some((d.id(), PathBuf::from(d.source()), d.name().to_string(), d.state_as::<Layers>()?.clone(), d.stroke().cloned(), kept))
+            .map(|d| {
+                let kept = d.kept().filter(|_| !self.docs.contains_key(&d.id())).map(PathBuf::from);
+                (d.id(), PathBuf::from(d.source()), d.name().to_string(), d.state().clone(), d.stroke().cloned(), kept)
             })
             .collect();
         // One document's trouble does not hold up the others.
@@ -564,7 +564,7 @@ impl PortEngine for RasterEngine {
         let all: Vec<_> = abyss_hadal_port_image::tiles(width, height).collect();
         let mut waves = all.chunks(WAVE);
         let mut ready = Vec::new().into_iter();
-        let written = self.images.write(path, spec, |tx, ty, out| {
+        let written = self.images.write(path, spec, &mut |tx, ty, out| {
             if ready.len() == 0 {
                 let wave = waves.next().ok_or("more tiles were asked for than there are")?;
                 ready = block(rt, client.render(doc, 0, wave)).map_err(failed)?.into_iter();

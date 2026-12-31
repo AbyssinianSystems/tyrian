@@ -7,7 +7,7 @@
 //! only renders the whole canvas.
 
 use crate::painting::changes;
-use abyss_hadal_core::Thumbnail;
+use abyss_hadal_app::Thumbnail;
 use abyss_hadal_port_raster::{Depth, LayerTiles, Plane, TILE};
 use colour_convert::ToSrgb;
 
