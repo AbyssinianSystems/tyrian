@@ -647,8 +647,8 @@ fn an_export_that_would_lose_something_is_refused() {
     let refused = |s: &mut Suite, to: &Path| s.run(&cmd("file.export", &[("path", text(to.to_str().unwrap()))])).unwrap_err().to_string();
     let (mut s, _) = shell();
     open(&mut s, &picture(d.path()));
-    let e = refused(&mut s, &d.path().join("out.jpg"));
-    assert!(e.contains("has to end in .png"), "{e}");
+    let e = refused(&mut s, &d.path().join("out.gif"));
+    assert!(e.contains("has to end in .png, .jpg, .tif or .webp"), "{e}");
 
     let float = d.path().join("float.tif");
     let colour = Colour::default();
@@ -675,6 +675,138 @@ fn an_export_that_would_lose_something_is_refused() {
     let e = refused(&mut s, &out);
     assert!(e.contains("for greys only"), "{e}");
     assert_eq!(std::fs::read(&out).unwrap(), before, "the file that was there stays");
+}
+
+/// Exports to `name` in `dir`. What was said after the size, and the file.
+fn export_as(s: &mut Suite, dir: &Path, name: &str, args: &[(&str, Value)]) -> (String, abyss_hadal_port_image_host::ImageData) {
+    let to = dir.join(name);
+    let args = [&[("path", text(to.to_str().unwrap()))], args].concat();
+    let said = run(s, "file.export", &args);
+    let (_, notes) = said.split_once(" bytes)").unwrap_or_else(|| panic!("{said}"));
+    (notes.into(), images().read(&to).unwrap())
+}
+
+/// Every pixel in sRGB, as the window shows it.
+fn in_srgb(image: &abyss_hadal_port_image_host::ImageData) -> Vec<[u8; 4]> {
+    let mut out = vec![];
+    for (i, tile) in image.tiles.iter().enumerate() {
+        let mut px = vec![0; (TILE * TILE * 4) as usize];
+        image.to_srgb.convert(tile, &mut px);
+        let i = i as u32;
+        let cols = image.info.width.div_ceil(TILE);
+        let (right, down) = ((image.info.width - i % cols * TILE).min(TILE), (image.info.height - i / cols * TILE).min(TILE));
+        let rows = px.as_chunks::<4>().0.chunks_exact(TILE as usize).take(down as usize);
+        out.extend(rows.flat_map(|row| row[..right as usize].to_vec()));
+    }
+    out
+}
+
+/// How far apart two pictures are: at most, and on average.
+fn apart(a: &[[u8; 4]], b: &[[u8; 4]]) -> (u8, f64) {
+    assert_eq!(a.len(), b.len());
+    let off = || a.as_flattened().iter().zip(b.as_flattened()).map(|(a, b)| a.abs_diff(*b));
+    (off().max().unwrap(), off().map(f64::from).sum::<f64>() / (a.len() * 4) as f64)
+}
+
+#[test]
+fn every_format_shows_the_document_as_it_is() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("tagged.png");
+    // Only a PNG has these colours. The others get a profile that means the same.
+    let chrm = Some([31_270, 32_900, 64_000, 33_000, 21_000, 71_000, 15_000, 6_000]);
+    tagged(&source, Colour { gama: Some(60_000), chrm, ..Colour::default() });
+    let (mut s, _) = shell();
+    open(&mut s, &source);
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C060"))]);
+    let (said, png) = export_as(&mut s, d.path(), "a.png", &[]);
+    assert_eq!((said.as_str(), png.info.depth), ("", FileDepth::U16));
+    let want = in_srgb(&png);
+
+    let (said, tiff) = export_as(&mut s, d.path(), "a.tif", &[]);
+    assert_eq!((said.as_str(), tiff.info.depth, tiff.info.channels), ("", FileDepth::U16, Channels::Rgba));
+    assert!(tiff.colour.icc.is_some() && tiff.tiles == png.tiles, "the same numbers");
+    assert!(apart(&in_srgb(&tiff), &want).0 <= 1);
+
+    let (said, webp) = export_as(&mut s, d.path(), "a.webp", &[]);
+    assert_eq!((said.as_str(), webp.info.depth), (". 16 bits per channel became 8.", FileDepth::U8));
+    let narrow = png.tiles.iter().map(|t| t.as_chunks().0.iter().map(|v| ((u32::from(u16::from_ne_bytes(*v)) + 128) / 257) as u8));
+    assert!(webp.colour.icc.is_some() && webp.tiles.iter().zip(narrow).all(|(got, want)| got.iter().copied().eq(want)));
+    assert!(apart(&in_srgb(&webp), &want).1 < 1.0);
+
+    let (said, jpeg) = export_as(&mut s, d.path(), "a.jpg", &[("quality", Value::Int(100)), ("background", text("#20A060"))]);
+    assert_eq!(said, ". 16 bits per channel became 8. Transparent parts show the background colour.");
+    assert_eq!((jpeg.info.depth, jpeg.info.channels, jpeg.colour.icc.is_some()), (FileDepth::U8, Channels::Rgb, true));
+    // As with a layer of that colour at the bottom.
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#20A060")), ("above", Value::Int(0))]);
+    let want = in_srgb(&export_as(&mut s, d.path(), "b.png", &[]).1);
+    let off = apart(&in_srgb(&jpeg), &want);
+    assert!(off.1 < 4.0, "{off:?}");
+
+    // A lower quality is a smaller file that is further from the picture.
+    for ext in ["jpg", "webp"] {
+        let mut of = |quality: i64| {
+            let name = format!("q{quality}.{ext}");
+            let (_, image) = export_as(&mut s, d.path(), &name, &[("quality", Value::Int(quality))]);
+            (std::fs::metadata(d.path().join(name)).unwrap().len(), apart(&in_srgb(&image), &want).1)
+        };
+        let (high, low) = (of(95), of(10));
+        assert!(high.0 > 2 * low.0 && high.1 < low.1 && low.1 < 40.0, "{ext}: {high:?} {low:?}");
+    }
+}
+
+#[test]
+fn what_a_format_cannot_hold_is_converted_and_said() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    let write = |name: &str, format, depth, channels, colour, px: &[u8]| {
+        let path = d.path().join(name);
+        let spec = EncodeSpec { format, width: 2, height: 2, depth, channels, colour };
+        let fill = |_, _, out: &mut [u8]| {
+            out.chunks_exact_mut(px.len()).for_each(|p| p.copy_from_slice(px));
+            Ok(())
+        };
+        images().write(&path, spec, fill).unwrap();
+        path
+    };
+    let first = |image: &abyss_hadal_port_image_host::ImageData| in_srgb(image)[0];
+
+    // Linear light, with more than white in it.
+    let light: Vec<u8> = [0.5f32, 2.0, 0.0, 1.0].iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let float = write("float.tif", EncodeFormat::Tiff, FileDepth::F32, Channels::Rgba, Colour::default(), &light);
+    open(&mut s, &float);
+    let (said, tiff) = export_as(&mut s, d.path(), "f.tiff", &[]);
+    assert_eq!((said.as_str(), tiff.info.depth, &tiff.tiles[0][..16]), ("", FileDepth::F32, &light[..]));
+    let (said, webp) = export_as(&mut s, d.path(), "f.webp", &[]);
+    assert_eq!((said.as_str(), first(&webp)), (". 32-bit float became 8 bits per channel in sRGB.", [188, 255, 0, 255]));
+    let (_, jpeg) = export_as(&mut s, d.path(), "f.jpg", &[("quality", Value::Int(100))]);
+    assert!(apart(&[first(&jpeg)], &[[188, 255, 0, 255]]).0 <= 2);
+
+    // Greys keep their profile in a JPEG, and become sRGB where they cannot.
+    let icc = Some(moxcms::ColorProfile::new_gray_with_gamma(1.0).encode().unwrap());
+    let colour = Colour { icc, ..Colour::default() };
+    let grey = write("grey.png", EncodeFormat::Png, FileDepth::U8, Channels::Gray, colour.clone(), &[128, 128, 128, 255]);
+    open(&mut s, &grey);
+    let (said, jpeg) = export_as(&mut s, d.path(), "g.jpg", &[]);
+    assert_eq!((said.as_str(), jpeg.info.channels, &jpeg.colour), ("", Channels::Gray, &colour));
+    assert!(apart(&[first(&jpeg)], &[[188, 188, 188, 255]]).0 <= 1);
+    let (said, tiff) = export_as(&mut s, d.path(), "g.tif", &[]);
+    assert_eq!(said, ". Its colours became sRGB, because a TIFF file cannot hold a profile for greys.");
+    assert_eq!((first(&tiff), tiff.colour.icc.is_none()), ([188, 188, 188, 255], true));
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#404080"))]);
+    let to = d.path().join("h.jpg");
+    let e = s.run(&cmd("file.export", &[("path", text(to.to_str().unwrap()))])).unwrap_err().to_string();
+    assert!(e.contains("for greys only") && !to.exists(), "{e}");
+    export_as(&mut s, d.path(), "h.webp", &[]);
+
+    // HDR: a PNG has it, and no profile does.
+    let white: Vec<u8> = [65535u16; 4].iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let cicp = Colour { cicp: Some([9, 16, 0, 1]), ..Colour::default() };
+    let hdr = write("hdr.png", EncodeFormat::Png, FileDepth::U16, Channels::Rgba, cicp.clone(), &white);
+    open(&mut s, &hdr);
+    assert_eq!(export_as(&mut s, d.path(), "i.png", &[]).1.colour, cicp);
+    let (said, tiff) = export_as(&mut s, d.path(), "i.tif", &[]);
+    assert!(said.contains("HDR") && said.ends_with("16 bits per channel became 8."), "{said}");
+    assert_eq!((first(&tiff), tiff.info.depth), ([255; 4], FileDepth::U8));
 }
 
 #[test]
