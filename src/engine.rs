@@ -10,16 +10,17 @@
 //!
 //! Calls block, but the shell runs this on its own worker thread (hadal ADR-012).
 
+use crate::export::{Plan, Source};
 use crate::kept;
 use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
 use crate::moving::transform_of;
 use crate::painting::{Moments, Painted, Pictures, Place, Strokes, changes, for_mask};
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_app::{
-    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
+    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ExportTo, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
     Thumbnail, Thumbnails,
 };
-use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
+use abyss_hadal_port_image::{Colour, Depth as FileDepth};
 use abyss_hadal_port_raster::{
     ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, Layer, LayerId, LayerTiles, MaskSource, MaskStep, Plane, RasterClient,
     RasterDoc, RasterPort, Rect, TILE, tile_grid, tiles_under,
@@ -44,9 +45,6 @@ const _: () = assert!(TILE == gpu_canvas::TILE && TILE == abyss_hadal_port_image
 /// Tiles rendered before they are converted for the canvas, so that a large document is not held
 /// twice at its full depth.
 const WAVE: usize = 64;
-
-/// What an export writes.
-pub const EXPORT_TYPE: &str = "png";
 
 /// How to start the raster adapter.
 #[derive(Clone)]
@@ -651,11 +649,8 @@ impl PortEngine<Layers> for RasterEngine {
         first
     }
 
-    /// Writes a PNG with the document's own depth and colour data. Nothing is converted.
-    fn export(&mut self, id: DocId, path: &Path) -> Result<u64, String> {
-        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXPORT_TYPE)) {
-            return Err(format!("{}: Tyrian exports PNG files, so the name has to end in .{EXPORT_TYPE}", path.display()));
-        }
+    /// Writes the document as [`Plan`] says.
+    fn export(&mut self, id: DocId, to: &mut ExportTo) -> Result<u64, String> {
         let (Some(Running { rt, client }), Some(held)) = (&self.running, self.docs.get_mut(&id)) else {
             return Err("the raster engine does not have this document".into());
         };
@@ -663,30 +658,31 @@ impl PortEngine<Layers> for RasterEngine {
         let depth = match held.spec.depth {
             Depth::U8 => FileDepth::U8,
             Depth::U16 => FileDepth::U16,
-            Depth::F32 => return Err("PNG holds 8 or 16 bits per channel, and this document has 32-bit float".into()),
+            Depth::F32 => FileDepth::F32,
         };
         let (width, height) = (held.spec.width, held.spec.height);
-        // A profile for greys does not fit a file with colours.
-        let grey = held.colour.icc.as_deref().is_some_and(is_grey_profile);
-        let channels = if grey { Channels::GrayAlpha } else { Channels::Rgba };
-        let spec = EncodeSpec { format: EncodeFormat::Png, width, height, depth, channels, colour: held.colour.clone() };
+        let linear = held.spec.color_space == ColorSpace::LinearSrgb;
+        let from = Source { width, height, depth, colour: &held.colour, to_srgb: &held.to_srgb, linear };
+        let path = to.path().to_path_buf();
+        let failed_at = |e: String| format!("{}: {e}", path.display());
+        let plan = Plan::new(&path, to.options(), &from).map_err(failed_at)?;
         let all: Vec<_> = abyss_hadal_port_image::tiles(width, height).collect();
         let mut waves = all.chunks(WAVE);
         let mut ready = Vec::new().into_iter();
-        let written = self.images.write(path, spec, &mut |tx, ty, out| {
+        let written = self.images.write(&path, plan.spec.clone(), &mut |tx, ty, out| {
             if ready.len() == 0 {
                 let wave = waves.next().ok_or("more tiles were asked for than there are")?;
-                ready = block(rt, client.render(doc, 0, wave)).map_err(failed)?.into_iter();
+                let rendered = block(rt, client.render(doc, 0, wave)).map_err(failed)?;
+                ready = for_file(&plan, rendered)?.into_iter();
             }
             let (at, tile) = ready.next().ok_or("the raster engine left out a tile")?;
             debug_assert_eq!(at, (tx, ty));
-            if grey && !is_grey(&tile, depth) {
-                return Err("its colour profile is for greys only, and its layers have colours".into());
-            }
             out.copy_from_slice(&tile);
             Ok(())
         });
-        written.map_err(|e| format!("{}: {e}", path.display()))
+        let bytes = written.map_err(failed_at)?;
+        plan.report(to);
+        Ok(bytes)
     }
 
     /// The painted tiles. Those a lost adapter had are painted again first, so it may keep none.
@@ -775,18 +771,7 @@ fn color_space(colour: &Colour, depth: Depth) -> ColorSpace {
     }
 }
 
-/// An ICC profile names the colours it describes at byte 16 of its header.
-fn is_grey_profile(icc: &[u8]) -> bool {
-    icc.get(16..20) == Some(b"GRAY")
-}
-
-/// Whether red, green and blue are the same in every pixel of a tile.
-fn is_grey(tile: &[u8], depth: FileDepth) -> bool {
-    let n = depth.sample_bytes();
-    tile.chunks_exact(4 * n).all(|px| px[..n] == px[n..2 * n] && px[..n] == px[2 * n..3 * n])
-}
-
-fn to_linear(v: f32) -> f32 {
+pub(crate) fn to_linear(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
@@ -853,6 +838,18 @@ fn for_canvas(to_srgb: &ToSrgb, tiles: Vec<CanvasTile>) -> Vec<CanvasTile> {
         let mut px = vec![0; TILE_BYTES];
         to_srgb.convert(&tile, &mut px);
         let _ = out.set((at, px.into()));
+    });
+    out.into_iter().map(|t| t.into_inner().expect("every tile was converted")).collect()
+}
+
+type FileTile = ((u32, u32), Vec<u8>);
+
+/// The tiles as the file has them.
+fn for_file(plan: &Plan<'_>, tiles: Vec<CanvasTile>) -> Result<Vec<FileTile>, String> {
+    let out: Vec<OnceLock<Result<_, String>>> = tiles.iter().map(|_| OnceLock::new()).collect();
+    Pool::shared().for_each(Priority::Normal, tiles.into_iter().zip(&out), |((at, tile), out)| {
+        let mut px = vec![0; plan.spec.depth.tile_bytes()];
+        let _ = out.set(plan.tile(at, &tile, &mut px).map(|()| (at, px)));
     });
     out.into_iter().map(|t| t.into_inner().expect("every tile was converted")).collect()
 }

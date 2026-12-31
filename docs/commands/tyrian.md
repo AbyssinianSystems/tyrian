@@ -13,7 +13,18 @@ Versions of Tyrian's commands, newest first. A bump is a planned change: hadal A
 What holds for all of them:
 
 - `tyrian.new` starts a transparent sRGB canvas with one empty layer, 8 or 16 bits per channel.
-- `file.export` writes a PNG with the depth and the colour data the document opened with. A 32-bit float document is refused, because PNG cannot hold it. So is a document with a grey-only colour profile whose layers have colours.
+- `file.export` writes a PNG, JPEG, TIFF or WebP, as the file's extension says. The file has the document's depth and colour profile where the format can hold them:
+
+  | Format | Depth | Transparency | Options |
+  | --- | --- | --- | --- |
+  | PNG (`.png`) | 8 or 16 bits | Yes | |
+  | JPEG (`.jpg`, `.jpeg`) | 8 bits | No: `background` shows through, white if not given | `quality`, 90 if not given |
+  | TIFF (`.tif`, `.tiff`) | 8 or 16 bits, or 32-bit float | Yes | |
+  | WebP (`.webp`) | 8 bits | Yes | `quality`. Without it every pixel is kept |
+
+- What an export converts, its message says: 16 bits per channel that became 8, 32-bit float that became 8 bits in sRGB, transparent parts that show the background. The document does not change.
+- Colours that a PNG describes without a profile get one in the other formats that means the same. Two kinds have none there and become sRGB, which the message says: HDR colours, and greys with a profile of their own in a TIFF or WebP.
+- An export is refused if it is a PNG of a 32-bit float document, or a PNG or JPEG of a document with a grey-only profile whose layers have colours. So is an option that the format does not take.
 - `file.save_as` writes a Tyrian document, `.tyr`: the opened image, the edits with their undo history, the pictures its brushes use, and the painted tiles (hadal ADR-063). The tiles are a cache, so that opening it does not paint the strokes again.
 - A layer is named by its id. The opened image or the empty layer of a new canvas is 1, and each new layer gets the next number. Undoing an addition gives its number back, so a recipe names the right layers.
 - In the window, the forms of these commands offer lists: `layer` the layers by name, with the selected one picked; `above` also the top and the bottom; `group` the groups; `mode` the blend modes. Recipes hold the id or the mode's own name.

@@ -9,6 +9,7 @@
 
 mod commands;
 mod engine;
+mod export;
 mod kept;
 mod layers;
 mod moving;
@@ -21,7 +22,7 @@ pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
 
-use abyss_hadal_app::{App, Choices, Commands, Images, Painter, PortEngine, Shown};
+use abyss_hadal_app::{App, Choices, Commands, ExportType, Images, Painter, PortEngine, Shown};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -76,8 +77,8 @@ impl App for Tyrian {
         Some(DOCUMENT_TYPE)
     }
 
-    fn export_type(&self) -> Option<&'static str> {
-        Some(engine::EXPORT_TYPE)
+    fn exports(&self) -> &'static [ExportType] {
+        export::EXPORTS
     }
 
     fn new_doc(&self, source: &Path) -> Layers {
