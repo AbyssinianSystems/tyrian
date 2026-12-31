@@ -4,6 +4,7 @@
 //! A document's layers: what its commands edit and its engine follows. It holds strokes, but no pixels.
 
 use crate::commands::{PASS_THROUGH, blend_name};
+use crate::moving::Change;
 use crate::painting::Place;
 use crate::painting::Strokes;
 use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId, Mask, MaskStep, Plane};
@@ -56,6 +57,11 @@ impl Entry {
     /// Whether its mask hides where nothing was painted on it.
     pub fn is_mask_inverted(&self) -> bool {
         is_mask_inverted(&self.layer)
+    }
+
+    /// Whether its pixels or its mask are scaled, turned or flipped. The brush does not follow that.
+    pub fn is_transformed(&self) -> bool {
+        self.layer.planes().any(|plane| self.layer.is_resampled(plane))
     }
 
     /// Its blend mode as `tyrian.set_layer_blend` names it.
@@ -243,6 +249,27 @@ impl Layers {
             layer = self.entry(id.0).and_then(|e| e.layer.parent);
         }
         false
+    }
+
+    /// Changes where a layer is on the canvas, and its mask with it. A group takes everything in it along.
+    pub(crate) fn transform(&mut self, id: i64, change: Change) -> Result<(), String> {
+        let entry = &self.entries[self.position(id)?];
+        let within: HashSet<LayerId> =
+            self.entries.iter().map(|e| e.layer.id).filter(|e| self.is_within(Some(*e), entry.layer.id)).collect();
+        if matches!(change, Change::Reset) && !self.entries.iter().any(|e| within.contains(&e.layer.id) && e.is_transformed()) {
+            return Err(format!("layer {id} (`{}`) is not scaled, turned or flipped", entry.name));
+        }
+        let nothing = match entry.layer.content {
+            Content::Group { .. } => "has nothing in it that can move",
+            _ => "is one colour everywhere, so it cannot move",
+        };
+        let nothing = format!("layer {id} (`{}`) {nothing}", entry.name);
+        let mut done = Ok(false);
+        self.change(|entries| {
+            let layers = entries.iter_mut().map(|e| &mut e.layer).filter(|l| within.contains(&l.id));
+            done = layers.map(|l| change.apply(l)).try_fold(false, |any, one| one.map(|one| any | one));
+        })?;
+        if done? { Ok(()) } else { Err(nothing) }
     }
 
     /// Changes one layer in place.

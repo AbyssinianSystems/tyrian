@@ -23,9 +23,17 @@ pub(crate) type Place = (LayerId, Plane);
 /// the shell does both for every engine request. The colours of their brushes are sRGB whatever the
 /// document's are.
 #[derive(Clone, Default)]
-pub struct Strokes(Arc<Vec<Arc<Stroke>>>);
+pub struct Strokes(Arc<Vec<Arc<Painted>>>);
 
-fn same(a: &Arc<Stroke>, b: &Arc<Stroke>) -> bool {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Painted {
+    pub stroke: Stroke,
+    /// Where the layer or the mask was on the canvas. The stroke's points are on the canvas, so when it is
+    /// painted again after a move, it has to be from there.
+    pub at: [i32; 2],
+}
+
+fn same(a: &Arc<Painted>, b: &Arc<Painted>) -> bool {
     Arc::ptr_eq(a, b) || a == b
 }
 
@@ -39,11 +47,15 @@ impl Strokes {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Stroke> {
-        self.0.iter().map(|s| &**s)
+        self.painted().map(|p| &p.stroke)
     }
 
-    pub(crate) fn push(&mut self, stroke: Stroke) {
-        Arc::make_mut(&mut self.0).push(Arc::new(stroke));
+    pub(crate) fn painted(&self) -> impl Iterator<Item = &Painted> {
+        self.0.iter().map(|p| &**p)
+    }
+
+    pub(crate) fn push(&mut self, stroke: Stroke, at: [i32; 2]) {
+        Arc::make_mut(&mut self.0).push(Arc::new(Painted { stroke, at }));
     }
 
     pub(crate) fn first(&self, n: usize) -> Strokes {
@@ -96,6 +108,16 @@ fn paintable(e: &Entry) -> Result<(), String> {
     Err(format!("layer {} (`{}`) {what}: paint on another layer", e.layer.id.0, e.name))
 }
 
+/// Where a stroke finds the pixels or the mask of a layer, or why it cannot.
+fn place(e: &Entry, plane: Plane) -> Result<[i32; 2], String> {
+    let what = if plane == Plane::Pixels { "" } else { "the mask of " };
+    let name = || format!("{what}layer {} (`{}`)", e.layer.id.0, e.name);
+    if e.layer.is_resampled(plane) {
+        return Err(format!("{} is scaled, turned or flipped: reset it to paint on it, or paint on another layer", name()));
+    }
+    e.layer.offset(plane).ok_or_else(|| format!("{} has nothing to paint on", name()))
+}
+
 impl Painter<Layers> for Tyrian {
     /// The selected layer, or its mask.
     fn target(&self, layers: &Layers) -> Result<Target, String> {
@@ -104,6 +126,7 @@ impl Painter<Layers> for Tyrian {
         if !on_mask {
             paintable(entry)?;
         }
+        place(entry, if on_mask { MASK } else { Plane::Pixels })?;
         // A stroke nobody sees is a mistake. `brush.stroke` itself allows it.
         let mut shown = Some(entry);
         while let Some(e) = shown {
@@ -123,7 +146,8 @@ impl Painter<Layers> for Tyrian {
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
         let Some(mask) = target.mask else {
             paintable(entry)?;
-            return layers.set(id, |e| e.strokes.push(stroke));
+            let at = place(entry, Plane::Pixels)?;
+            return layers.set(id, |e| e.strokes.push(stroke, at));
         };
         if !entry.has_mask() || Plane::Mask(mask) != MASK {
             return Err(format!("layer {id} (`{}`) has no mask {mask}", entry.name));
@@ -131,9 +155,10 @@ impl Painter<Layers> for Tyrian {
         if stroke.setup.brush.mode == Mode::Behind {
             return Err("a mask has nothing behind it: paint or erase on it".into());
         }
+        let at = place(entry, MASK)?;
         let Stroke { setup, points } = stroke;
         let stroke = Stroke { setup: for_mask(setup, entry.is_mask_inverted()), points };
-        layers.set(id, |e| e.mask_strokes.push(stroke))
+        layers.set(id, |e| e.mask_strokes.push(stroke, at))
     }
 }
 
@@ -258,7 +283,7 @@ mod tests {
     fn strokes(xs: &[u8]) -> Strokes {
         let mut out = Strokes::default();
         for x in xs {
-            out.push(Stroke { points: vec![Point::new(f32::from(*x), 0.0, 0.0)], ..Stroke::default() });
+            out.push(Stroke { points: vec![Point::new(f32::from(*x), 0.0, 0.0)], ..Stroke::default() }, [0, 0]);
         }
         out
     }
@@ -272,6 +297,9 @@ mod tests {
         assert!(a.starts_with(&strokes(&[1, 2])) && a.starts_with(&strokes(&[])) && a.starts_with(&a.clone()));
         assert!(!a.starts_with(&strokes(&[2])) && !strokes(&[1, 2]).starts_with(&a));
         assert_eq!((a.first(2), a.first(3)), (strokes(&[1, 2]), a));
+        let mut moved = strokes(&[1, 2]);
+        moved.push(strokes(&[3]).iter().next().unwrap().clone(), [4, 0]);
+        assert_ne!(moved, strokes(&[1, 2, 3]), "the same stroke on a layer that was elsewhere");
     }
 
     #[test]

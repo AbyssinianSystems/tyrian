@@ -152,6 +152,14 @@ fn paint(t: &mut Test, dir: &Path) -> Vec<Vec<[u8; 4]>> {
     step(t, &|t| t.stroke(2, 0, "size=30", &line(9, 190.0)));
     step(t, &|t| drop(t.run("tyrian.set_layer_opacity", &[("layer", int(2)), ("opacity", Value::Float(0.7))])));
     step(t, &|t| t.stroke(2, -1, "size=20 color=0,0,1", &line(9, 185.0)));
+    // Strokes from before and after a move, on a layer that ends up turned.
+    let by = |x, y| [("layer", int(2)), ("x", int(x)), ("y", int(y))];
+    step(t, &|t| drop(t.run("tyrian.move_layer_by", &by(30, -20))));
+    step(t, &|t| t.stroke(2, -1, "size=20 color=1,0,1", &line(9, 160.0)));
+    step(t, &|t| t.stroke(2, 0, "size=10", &line(9, 170.0)));
+    let (degrees, middle) = (("degrees", Value::Float(25.0)), Value::Float(130.0));
+    step(t, &|t| drop(t.run("tyrian.rotate_layer", &[("layer", int(2)), degrees.clone(), ("x", middle.clone()), ("y", middle.clone())])));
+    step(t, &|t| t.stroke(1, -1, "size=20 color=1,1,0", &line(9, 240.0)));
     // Every picture is Hadal's by now.
     files.iter().skip(1).for_each(|f| std::fs::remove_file(f).unwrap());
     states
@@ -216,9 +224,9 @@ fn a_crash_loses_no_stroke() {
     let mut t = Test::new(d.path());
     t.run("doc.recover", &[]);
     assert!(t.shown() == states[last]);
-    assert_eq!(t.painted(), 7, "no document held them");
+    assert_eq!(t.painted(), 10, "no document held them");
     t.path("file.save_as", &d.path().join("one"));
-    t.stroke(2, -1, "size=20 color=0,0,1", &line(9, 100.0));
+    t.stroke(1, -1, "size=20 color=0,0,1", &line(9, 100.0));
     let more = t.shown();
     drop(t);
     let mut t = Test::new(d.path());

@@ -12,7 +12,8 @@
 
 use crate::kept;
 use crate::layers::{BACKGROUND, Layers, is_mask_inverted};
-use crate::painting::{Moments, Pictures, Place, Strokes, changes, for_mask};
+use crate::moving::transform_of;
+use crate::painting::{Moments, Painted, Pictures, Place, Strokes, changes, for_mask};
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_app::{
     Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
@@ -20,8 +21,8 @@ use abyss_hadal_app::{
 };
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_raster::{
-    ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, LayerTiles, Plane, RasterClient, RasterDoc, RasterPort, Rect, TILE,
-    tile_grid, tiles_under,
+    ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, Layer, LayerId, LayerTiles, MaskSource, MaskStep, Plane, RasterClient,
+    RasterDoc, RasterPort, Rect, TILE, tile_grid, tiles_under,
 };
 use brush_model::commands::Target;
 use brush_model::{Setup, Stroke};
@@ -340,9 +341,9 @@ impl Held {
         let graph = self.doc.as_ref()?.graph();
         let subject = |place: Place| {
             let layer = graph.layer(place.0)?;
-            let offset = layer.offset(place.1)?;
+            let (offset, back) = (layer.offset(place.1)?, transform_of(layer, place.1).and_then(|t| t.inverse()));
             let (outside, inverted) = (layer.outside(place.1).unwrap_or(0.0), place.1 != Plane::Pixels && is_mask_inverted(layer));
-            Some((place, Subject { plane: place.1, tiles: self.tiles(place), offset, outside, inverted }))
+            Some((place, Subject { plane: place.1, tiles: self.tiles(place), offset, back, outside, inverted }))
         };
         let subjects: Vec<_> = want.places().filter_map(|(place, _)| subject(place)).collect();
         let mut had = std::mem::take(&mut self.thumbnails);
@@ -453,14 +454,31 @@ impl Hand<'_> {
                 from
             }
         };
-        for (i, Stroke { setup, points }) in want.iter().enumerate().skip(from) {
+        // Where it is now, if it has to go back to where a stroke was painted.
+        let mut now = None;
+        for (i, Painted { stroke: Stroke { setup, points }, at }) in want.painted().enumerate().skip(from) {
             let tiles = held.tiles(place);
+            let layer = held.doc().graph().layer(place.0).ok_or("a layer to paint on is gone")?;
+            if layer.offset(place.1) != Some(*at) || layer.is_resampled(place.1) {
+                let layer = layer.clone();
+                let there = painted_at(layer.clone(), place.1, *at);
+                now.get_or_insert(layer);
+                self.set_layer(held, there)?;
+            }
             self.begin(held, place, setup)?;
             self.finish(held, points).map_err(failed)?;
             held.moments.add(place, want.first(i + 1), &tiles, held.tiles(place));
         }
+        if let Some(layer) = now {
+            self.set_layer(held, layer)?;
+        }
         held.painted.insert(place, want.clone());
         Ok(())
+    }
+
+    fn set_layer(&self, held: &mut Held, layer: Layer) -> Result<(), String> {
+        let changed = block(self.rt, self.client.apply(held.doc(), vec![GraphDelta::Set(layer)]));
+        held.settle(changed).map_err(failed)
     }
 
     /// Goes on with the stroke under the pointer.
@@ -694,6 +712,23 @@ fn in_document_colours(mut graph: Graph, space: &ColorSpace) -> Graph {
     graph
 }
 
+/// The layer with one plane where a stroke was painted on it: only moved, to `at`.
+fn painted_at(mut layer: Layer, plane: Plane, at: [i32; 2]) -> Layer {
+    if plane == Plane::Pixels {
+        layer.content = Content::pixels(at);
+        return layer;
+    }
+    for step in layer.mask.iter_mut().flat_map(|m| &mut m.steps) {
+        if let MaskStep::Shape(shape) = step
+            && let MaskSource::Painted(p) = &mut shape.source
+            && Plane::Mask(p.id) == plane
+        {
+            (p.offset, p.transform) = (at, None);
+        }
+    }
+    layer
+}
+
 /// Edits that turn `have` into `want`. From the top down, so that a layer's place can be given by the
 /// one above it, which is already right.
 fn deltas(have: &Graph, want: &Graph) -> Vec<GraphDelta> {
@@ -747,7 +782,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abyss_hadal_port_raster::Layer;
 
     fn graph(layers: &[(u64, f32)]) -> Graph {
         let layer = |&(id, opacity): &(u64, f32)| Layer { opacity, ..Layer::new(LayerId(id), Content::pixels([0, 0])) };
