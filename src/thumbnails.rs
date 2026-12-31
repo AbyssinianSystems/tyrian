@@ -19,8 +19,11 @@ const LOOKS: u32 = 8;
 pub(crate) struct Subject {
     pub plane: Plane,
     pub tiles: LayerTiles,
-    /// Where its first tile lies on the canvas. Tyrian does not transform or repeat layers yet.
+    /// Where its first tile lies on the canvas. Tyrian does not repeat layers.
     pub offset: [i32; 2],
+    /// From the canvas, less `offset`, to its pixels, if it is scaled, turned or flipped. Tyrian has no
+    /// perspective, so the last row is 0, 0, 1.
+    pub back: Option<[[f64; 3]; 3]>,
     /// What a mask is where it has no tile.
     pub outside: f32,
     pub inverted: bool,
@@ -29,7 +32,7 @@ pub(crate) struct Subject {
 impl Subject {
     /// Whether it has the very same tiles in the same place. Tiles are not compared pixel by pixel.
     pub(crate) fn is_same(&self, o: &Subject) -> bool {
-        (self.plane, self.offset, self.outside, self.inverted) == (o.plane, o.offset, o.outside, o.inverted)
+        (self.plane, self.offset, self.back, self.outside, self.inverted) == (o.plane, o.offset, o.back, o.outside, o.inverted)
             && changes(&self.tiles, &o.tiles).is_empty()
     }
 }
@@ -94,16 +97,22 @@ impl Reader<'_> {
         const SIDE: i32 = TILE as i32;
         let y = y as i32 - self.of.offset[1];
         let (channels, bytes) = (self.of.plane.channels(), self.depth.sample_bytes());
-        let mut here: Option<(i32, Option<&[u8]>)> = None;
+        let (mut here, mut tile) = (None, None);
         for (xs, sum) in xs.iter().zip(sums) {
             for &x in xs {
                 let x = x as i32 - self.of.offset[0];
-                let tx = x.div_euclid(SIDE);
-                let tile = match here {
-                    Some((at, tile)) if at == tx => tile,
-                    _ => self.of.tiles.get(&(tx, y.div_euclid(SIDE))).map(|t| &t[..]),
+                let (x, y) = match self.of.back {
+                    None => (x, y),
+                    Some(m) => {
+                        let (u, v) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                        let to = |row: [f64; 3]| (row[0] * u + row[1] * v + row[2]).floor() as i32;
+                        (to(m[0]), to(m[1]))
+                    }
                 };
-                here = Some((tx, tile));
+                let tile_at = (x.div_euclid(SIDE), y.div_euclid(SIDE));
+                if here != Some(tile_at) {
+                    (here, tile) = (Some(tile_at), self.of.tiles.get(&tile_at).map(|t| &t[..]));
+                }
                 let Some(tile) = tile else {
                     // Nothing for pixels.
                     if channels == 1 {
@@ -150,7 +159,7 @@ mod tests {
     use std::sync::Arc;
 
     fn subject(plane: Plane, tiles: LayerTiles) -> Subject {
-        Subject { plane, tiles, offset: [0, 0], outside: 1.0, inverted: false }
+        Subject { plane, tiles, offset: [0, 0], back: None, outside: 1.0, inverted: false }
     }
 
     fn at(t: &Thumbnail, x: u32, y: u32) -> [u8; 4] {
@@ -191,6 +200,10 @@ mod tests {
             // Moved a tile to the left and up, half of what was there is off the canvas.
             of.offset = [-(TILE as i32), 0];
             assert_eq!(at(&picture(&of, (4 * TILE, 2 * TILE), depth, &srgb), 5, 5), [0, 255, 0, 128]);
+            // Twice as large, the red goes on to twice as far.
+            (of.offset, of.back) = ([0, 0], Some([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]]));
+            let t = picture(&of, (4 * TILE, 2 * TILE), depth, &srgb);
+            assert_eq!([at(&t, 15, 31), at(&t, 16, 0), at(&t, 40, 31)], [[255, 0, 0, 255], [0; 4], [0, 255, 0, 128]]);
         }
     }
 
