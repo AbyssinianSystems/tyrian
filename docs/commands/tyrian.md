@@ -4,6 +4,7 @@ Versions of Tyrian's commands, newest first. A bump is a planned change: hadal A
 
 | Version | Class | Change |
 | --- | --- | --- |
+| 7 | additive | `tyrian.place_image` adds a picture file as a layer. Nothing to upgrade: files pinned at 1 to 6 run as before. |
 | 6 | additive | Copies, merging and locks: `tyrian.duplicate_layer`, `tyrian.merge_down`, `tyrian.merge_layers`, `tyrian.merge_group`, `tyrian.flatten`, `tyrian.set_layer_locked`, `tyrian.set_transparency_locked`. Several layers in one step: `tyrian.group_layers`, `tyrian.remove_layers`, `tyrian.move_layers`, `tyrian.move_layers_by`, `tyrian.set_layers_visible`, and a `how` parameter on `tyrian.select_layer`. Nothing to upgrade: files pinned at 1 to 5 run as before. |
 | 5 | additive | The whole image: `tyrian.crop`, `tyrian.resize_canvas`, `tyrian.resize_image`, `tyrian.rotate_image`, `tyrian.flip_image`. `tyrian.reset_layer` goes back to where those put a layer. Nothing to upgrade: files pinned at 1 to 4 run as before. |
 | 4 | additive | Where layers are on the canvas: `tyrian.move_layer_by`, `tyrian.scale_layer`, `tyrian.rotate_layer`, `tyrian.flip_layer`, `tyrian.reset_layer`. Nothing to upgrade: files pinned at 1 to 3 run as before. |
@@ -26,7 +27,10 @@ What holds for all of them:
 - What an export converts, its message says: 16 bits per channel that became 8, 32-bit float that became 8 bits in sRGB, transparent parts that show the background. The document does not change.
 - Colours that a PNG describes without a profile get one in the other formats that means the same. Two kinds have none there and become sRGB, which the message says: HDR colours, and greys with a profile of their own in a TIFF or WebP.
 - An export is refused if it is a PNG of a 32-bit float document, or a PNG or JPEG of a document with a grey-only profile whose layers have colours. So is an option that the format does not take.
-- `file.save_as` writes a Tyrian document, `.tyr`: the opened image, the edits with their undo history, the pictures its brushes use, and the painted tiles (hadal ADR-063). The tiles are a cache, so that opening it does not paint the strokes again.
+- `file.save_as` writes a Tyrian document, `.tyr`: the opened image, the edits with their undo history, the pictures its brushes use and that were placed in it, and the painted tiles (hadal ADR-063). The tiles are a cache, so that opening it does not paint the strokes again.
+- `tyrian.place_image` adds a PNG, JPEG, TIFF or WebP file as a layer, in the middle of the canvas and at its own size. What reaches past the canvas is out of sight, and shows when the layer is moved or scaled. The layer is called after the file if `name` is empty. In the window, a file that is dropped on the canvas is placed.
+- The document keeps a copy of a placed file, so the file can change or go. An exported recipe takes the copy along in the folder beside it.
+- A placed picture with other colours or another depth than the document's is converted, and the message says so. Colours that the document cannot hold are lost, as are values above 1 of a 32-bit float picture whose colours or depth change. One whose colours cannot be converted is refused.
 - A layer is named by its id. The opened image or the empty layer of a new canvas is 1, and each new layer gets the next number. Undoing an addition gives its number back, so a recipe names the right layers.
 - In the window, the forms of these commands offer lists: `layer` the layers by name, with the selected one picked; `above` also the top and the bottom; `group` the groups; `mode` the blend modes. Recipes hold the id or the mode's own name.
 - `above` says which layer another goes on top of: an id, 0 for the bottom or -1 for the top.

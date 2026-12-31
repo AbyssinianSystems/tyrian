@@ -2332,3 +2332,229 @@ fn the_panel_works_on_all_that_is_selected() {
         }
     }
 }
+
+/// An opaque picture of 40 x 30 pixels, with no two alike.
+fn small(x: u32, y: u32) -> [u8; 4] {
+    [(x * 6) as u8, (y * 8) as u8, ((x * 5) ^ (y * 7)) as u8, 255]
+}
+
+/// Writes a picture as `spec` says, from 8-bit pixels.
+fn write(path: &Path, spec: EncodeSpec, pixel: fn(u32, u32) -> [u8; 4]) {
+    let (width, height, depth) = (spec.width, spec.height, spec.depth);
+    let fill = |tx: u32, ty: u32, out: &mut [u8]| {
+        for (i, px) in out.chunks_exact_mut(4 * depth.tile_bytes() / (TILE * TILE * 4) as usize).enumerate() {
+            let (x, y) = (tx * TILE + i as u32 % TILE, ty * TILE + i as u32 / TILE);
+            if x < width && y < height {
+                let bytes = pixel(x, y).into_iter().flat_map(|v| match depth {
+                    FileDepth::U8 => vec![v],
+                    FileDepth::U16 => (u16::from(v) * 257).to_ne_bytes().to_vec(),
+                    FileDepth::F32 => (f32::from(v) / 255.0).to_ne_bytes().to_vec(),
+                });
+                px.copy_from_slice(&bytes.collect::<Vec<_>>());
+            }
+        }
+        Ok(())
+    };
+    images().write(path, spec, fill).unwrap();
+}
+
+fn small_spec(format: EncodeFormat, depth: FileDepth, colour: Colour) -> EncodeSpec {
+    let channels = if matches!(format, EncodeFormat::Jpeg { .. }) { Channels::Rgb } else { Channels::Rgba };
+    EncodeSpec { format, width: 40, height: 30, depth, channels, colour }
+}
+
+fn srgb() -> Colour {
+    Colour { srgb_intent: Some(0), ..Colour::default() }
+}
+
+fn display_p3() -> Colour {
+    Colour { cicp: Some([12, 13, 0, 1]), ..Colour::default() }
+}
+
+fn place(path: &Path, args: &[(&str, Value)]) -> Invocation {
+    cmd("tyrian.place_image", &[&[("path", text(path.to_str().unwrap()))], args].concat())
+}
+
+/// What the canvas shows from `at` on, as large as a [`small`] picture.
+fn window(s: &Suite, [left, top]: [u32; 2]) -> Vec<[u8; 4]> {
+    let (all, [w, _]) = (shown(s), canvas(s));
+    (0..30).flat_map(|y| (0..40).map(move |x| (x, y))).map(|(x, y)| all[((y + top) * w + x + left) as usize]).collect()
+}
+
+/// In the middle of the canvas of [`picture`].
+const MIDDLE: [u32; 2] = [130, 120];
+
+#[test]
+fn a_placed_picture_shows_in_the_middle_whatever_its_format() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let before = shown(&s);
+    let formats = [
+        ("a.png", EncodeFormat::Png),
+        ("b.jpg", EncodeFormat::Jpeg { quality: 90 }),
+        ("c.tif", EncodeFormat::Tiff),
+        ("d.webp", EncodeFormat::WebpLossless),
+    ];
+    for (i, (file, format)) in formats.into_iter().enumerate() {
+        let path = d.path().join(file);
+        write(&path, small_spec(format, FileDepth::U8, srgb()), small);
+        // What the file itself shows.
+        let want = in_srgb(&images().read(&path).unwrap());
+        let said = s.run(&place(&path, &[])).unwrap();
+        assert_eq!(said, format!("Placed {}: 8 bits per channel became 16 bits per channel.", &file[..1]));
+        let layers = layers(&s);
+        let new = layers.selected().unwrap();
+        assert_eq!((new.name.as_str(), new.layer.id.0), (&file[..1], i as u64 + 2));
+        assert_eq!(window(&s, MIDDLE), want, "{file}");
+        // Around it, nothing changed.
+        let around = |i: &usize| !(130..170).contains(&(i % W as usize)) || !(120..150).contains(&(i / W as usize));
+        let now = shown(&s);
+        assert!((0..now.len()).filter(around).all(|i| now[i] == before[i]), "{file}");
+        if i == 0 {
+            // Exactly the pixels that were written.
+            assert_eq!(want, (0..30).flat_map(|y| (0..40).map(move |x| small(x, y))).collect::<Vec<_>>());
+        }
+    }
+    for _ in 0..4 {
+        run(&mut s, "history.undo", &[]);
+    }
+    assert!(shown(&s) == before);
+    run(&mut s, "history.redo", &[]);
+    assert_eq!(window(&s, MIDDLE)[41], small(1, 1));
+}
+
+#[test]
+fn a_placed_picture_gets_the_documents_colours_and_depth() {
+    let d = tempfile::tempdir().unwrap();
+    let file = |name: &str, format, depth, colour| {
+        let path = d.path().join(name);
+        write(&path, small_spec(format, depth, colour), small);
+        path
+    };
+    let icc = colour_convert::profile_of(colour_convert::Space::Cicp([12, 13, 0, 1])).unwrap();
+    let icc = || Colour { icc: Some(icc.clone()), ..Colour::default() };
+    let linear = |depth| Colour { gama: (depth != FileDepth::F32).then_some(100_000), ..Colour::default() };
+    let (png, tiff) = (EncodeFormat::Png, EncodeFormat::Tiff);
+    let (u8, u16, f32) = (FileDepth::U8, FileDepth::U16, FileDepth::F32);
+    let pictures = [
+        ("srgb8", file("srgb8.png", png, u8, srgb()), u8, "s"),
+        ("p3", file("p3.png", png, u8, display_p3()), u8, "p"),
+        ("p3icc", file("p3icc.tif", tiff, u16, icc()), u16, "p"),
+        ("linear", file("linear.png", png, u16, linear(u16)), u16, "l"),
+        ("float", file("float.tif", tiff, f32, linear(f32)), f32, "l"),
+    ];
+    let bits = |depth| match depth {
+        FileDepth::U8 => "8 bits per channel",
+        FileDepth::U16 => "16 bits per channel",
+        FileDepth::F32 => "32-bit float",
+    };
+    for (into, source, depth, colours) in &pictures {
+        for (from, path, had, own) in &pictures {
+            let (mut s, _) = shell();
+            open(&mut s, source);
+            let small_image = |s: &Suite| {
+                let p = &s.active_doc().unwrap().image().expect("pixels").pyramid;
+                (0..30u32).flat_map(|y| (0..40u32).map(move |x| p.pixel(0, x.into(), y.into()))).collect::<Vec<_>>()
+            };
+            run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(1)), ("visible", Value::Bool(false))]);
+            let said = s.run(&place(path, &[])).unwrap();
+            let changes = [
+                (own != colours).then(|| "its colours were converted to the document's".to_string()),
+                (had != depth).then(|| format!("{} became {}", bits(*had), bits(*depth))),
+            ];
+            let changes: Vec<_> = changes.into_iter().flatten().collect();
+            let want = if changes.is_empty() { "Place image".into() } else { format!("Placed {from}: {}.", changes.join(", and ")) };
+            assert_eq!(said, want, "{from} into {into}");
+            // The window shows the picture as if it were opened by itself.
+            let alone = in_srgb(&images().read(path).unwrap());
+            let (most, mean) = apart(&small_image(&s), &alone);
+            // Next to a bright channel, one step of an 8-bit document is several in a channel near black.
+            let limit = if *depth == u8 && own != colours { 8 } else { 1 };
+            assert!(most <= limit && mean < 0.6, "{from} into {into}: {most} apart at most, {mean} on average");
+        }
+    }
+}
+
+#[test]
+fn a_placed_picture_is_a_layer_like_any_other() {
+    let d = tempfile::tempdir().unwrap();
+    let (file, small_file, large) = (picture(d.path()), d.path().join("small.png"), d.path().join("large.png"));
+    write(&small_file, small_spec(EncodeFormat::Png, FileDepth::U8, srgb()), small);
+    let spec = EncodeSpec { width: 620, height: 530, ..small_spec(EncodeFormat::Png, FileDepth::U16, srgb()) };
+    write(&large, spec, |x, y| [(x / 3) as u8, (y / 3) as u8, (x ^ y) as u8, 255]);
+    let (mut s, _) = shell();
+    open(&mut s, &file);
+    let (above, group, name) = ("above", "group", "name");
+    // Larger than the canvas: cut off on all sides, and still there when it is moved.
+    assert_eq!(s.run(&place(&large, &[(above, Value::Int(0))])).unwrap(), "Place image", "there is nothing to convert");
+    run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(1)), ("visible", Value::Bool(false))]);
+    let at = |x: u32, y: u32| [(x / 3) as u8, (y / 3) as u8, (x ^ y) as u8, 255];
+    assert_eq!((pixel(&s, 0, 0), pixel(&s, W - 1, H - 1)), (at(160, 130), at(459, 399)));
+    s.run(&move_by(2, 160, 130)).unwrap();
+    assert_eq!(pixel(&s, 0, 0), at(0, 0));
+    run(&mut s, "tyrian.add_group", &[]);
+    s.run(&place(&small_file, &[(group, Value::Int(3)), (name, text("Logo"))])).unwrap();
+    assert_eq!(rows(&s), [(3, 0), (4, 1), (1, 0), (2, 0)]);
+    assert_eq!(layers(&s).entry(4).unwrap().name, "Logo");
+    // A copy, paint on it, and both merged.
+    let mut states = vec![shown(&s)];
+    for inv in [
+        ints("tyrian.duplicate_layer", &[("layer", 4)]),
+        move_by(5, 30, 20),
+        stroke(5, RED, &points(9, 150.0)),
+        around("tyrian.rotate_layer", 4, &[("degrees", Value::Float(20.0))]),
+        these("tyrian.merge_layers", "4,5"),
+        stroke(4, SOFT_BLUE, &points(9, 130.0)),
+    ] {
+        let had = shown(&s);
+        s.run(&inv).unwrap_or_else(|e| panic!("{inv:?}: {e}"));
+        match inv.id.as_str() {
+            "tyrian.duplicate_layer" => assert!(shown(&s) == had, "it lies on the first one"),
+            "tyrian.merge_layers" => alike("merged", &had, &shown(&s), 1.0),
+            _ => assert!(shown(&s) != had, "{inv:?}"),
+        }
+        states.push(shown(&s));
+    }
+    for state in states.iter().rev().skip(1) {
+        run(&mut s, "history.undo", &[]);
+        assert!(shown(&s) == *state);
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_placed_says_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (text_file, cut) = (d.path().join("notes.png"), d.path().join("cut.png"));
+    std::fs::write(&text_file, "not a picture").unwrap();
+    write(&cut, small_spec(EncodeFormat::Png, FileDepth::U8, srgb()), small);
+    let bytes = std::fs::read(&cut).unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let before = shown(&s);
+    refused(&mut s, &place(&text_file, &[]), "cannot place `notes`");
+    refused(&mut s, &place(&d.path().join("gone.png"), &[]), "gone");
+    refused(&mut s, &place(&cut, &[("group", Value::Int(1))]), "is not a group");
+    // Its header is fine, and its pixels are not.
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    refused(&mut s, &place(&cut, &[]), "the picture `cut`");
+    assert!(shown(&s) == before);
+    std::fs::write(&cut, &bytes).unwrap();
+    s.run(&place(&cut, &[])).unwrap();
+    assert_eq!(window(&s, MIDDLE)[0], small(0, 0));
+}
+
+#[test]
+fn a_picture_that_is_dropped_is_placed() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("Dropped.PNG");
+    write(&d.path().join("small.png"), small_spec(EncodeFormat::Png, FileDepth::U8, srgb()), small);
+    std::fs::rename(d.path().join("small.png"), &file).unwrap();
+    let (mut s, _) = shell();
+    assert_eq!(s.drop_file(&file).id, "file.open");
+    open(&mut s, &picture(d.path()));
+    let dropped = s.drop_file(&file);
+    s.run(&dropped).unwrap();
+    assert_eq!((dropped.id.as_str(), window(&s, MIDDLE)[0]), ("tyrian.place_image", small(0, 0)));
+    assert_eq!(layers(&s).selected().unwrap().name, "Dropped");
+}

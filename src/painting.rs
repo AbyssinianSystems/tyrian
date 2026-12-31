@@ -8,6 +8,7 @@ use crate::Tyrian;
 use crate::layers::{Entry, Layers, MASK};
 use crate::merging::Merged;
 use crate::moving::transform_of;
+use crate::placing::Placed;
 use abyss_hadal_app::{Images, Painter};
 use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
 use brush_model::commands::Target;
@@ -38,6 +39,8 @@ pub(crate) enum Origin {
     Nothing,
     /// The image the document was opened from.
     Image,
+    /// A picture of its own.
+    Placed(Arc<Placed>),
     Merged(Arc<Merged>),
 }
 
@@ -45,6 +48,7 @@ impl PartialEq for Origin {
     fn eq(&self, o: &Origin) -> bool {
         match (self, o) {
             (Origin::Nothing, Origin::Nothing) | (Origin::Image, Origin::Image) => true,
+            (Origin::Placed(a), Origin::Placed(b)) => a == b,
             (Origin::Merged(a), Origin::Merged(b)) => Arc::ptr_eq(a, b) || a == b,
             _ => false,
         }
@@ -77,6 +81,10 @@ impl Strokes {
     /// On the opened image.
     pub(crate) fn on_image() -> Strokes {
         Strokes { from: Origin::Image, ..Strokes::default() }
+    }
+
+    pub(crate) fn placed(from: Placed) -> Strokes {
+        Strokes { from: Origin::Placed(Arc::new(from)), ..Strokes::default() }
     }
 
     pub(crate) fn merged(from: Merged) -> Strokes {
