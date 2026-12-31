@@ -23,15 +23,15 @@ undocumented_unsafe_blocks = "warn"
 # Not `abyss-hadal-core`: an app does without it (hadal ADR-062). One revision for all of them. The URL is
 # spelled exactly like this everywhere: hadal patches it by this text.
 [dependencies]
-abyss-hadal-app = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-abyss-hadal-port-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-brush-model = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a", features = ["commands"] }
-colour-convert = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-cpu-pool = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-design-tokens = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-gpu-canvas = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a", default-features = false }
-port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
+abyss-hadal-app = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+abyss-hadal-port-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+brush-model = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a", features = ["commands"] }
+colour-convert = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+cpu-pool = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+design-tokens = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+gpu-canvas = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a", default-features = false }
+port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
 # Painted tiles in saved documents (`kept.rs`).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,13 +41,13 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Hadal around the app: the shell core, and what reads and writes image files.
-abyss-hadal-core = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-abyss-hadal-port-image-host = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
+abyss-hadal-core = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+abyss-hadal-port-image-host = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
 # The engines in process, for tests only (hadal `design-engine-ports.md` 3.6), and the reference
 # compositor to compare pixels with.
-abyss-hadal-adapter-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
-abyss-hadal-port-raster-conformance = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2ca6ae0b3748060810d0c99ac6139d49493db44a" }
+abyss-hadal-adapter-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
+abyss-hadal-port-raster-conformance = { git = "https://github.com/AbyssinianSystems/hadal", rev = "2cff80e7d62873afb9feb70a38f3d5693a5c7b7a" }
 # Makes a colour profile for greys.
 moxcms = "0.9.3"
 png = "0.18"
