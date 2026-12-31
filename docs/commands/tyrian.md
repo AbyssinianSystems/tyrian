@@ -4,6 +4,7 @@ Versions of Tyrian's commands, newest first. A bump is a planned change: hadal A
 
 | Version | Class | Change |
 | --- | --- | --- |
+| 5 | additive | The whole image: `tyrian.crop`, `tyrian.resize_canvas`, `tyrian.resize_image`, `tyrian.rotate_image`, `tyrian.flip_image`. `tyrian.reset_layer` goes back to where those put a layer. Nothing to upgrade: files pinned at 1 to 4 run as before. |
 | 4 | additive | Where layers are on the canvas: `tyrian.move_layer_by`, `tyrian.scale_layer`, `tyrian.rotate_layer`, `tyrian.flip_layer`, `tyrian.reset_layer`. Nothing to upgrade: files pinned at 1 to 3 run as before. |
 | 3 | additive | Layer masks: `tyrian.add_mask`, `tyrian.remove_mask`, `tyrian.invert_mask`, `tyrian.set_mask_enabled`, and a `mask` parameter on `tyrian.select_layer`. `brush.stroke` takes a `mask` of 0. Nothing to upgrade: files pinned at 1 or 2 run as before. |
 | 2 | additive | Layer groups: `tyrian.add_group`, a `group` parameter on `tyrian.add_layer`, `tyrian.add_fill_layer` and `tyrian.move_layer`, and the blend mode `pass-through`. `tyrian.select_layer`. Nothing to upgrade: files pinned at 1 run as before. |
@@ -22,16 +23,23 @@ What holds for all of them:
 - A layer or a group can have one mask. A new one is white, which hides nothing. `tyrian.invert_mask` turns what it shows round, also what is painted on it later: black always hides. `tyrian.set_mask_enabled` switches it off without losing it.
 - Adding a mask selects its layer with the mask to paint on. `tyrian.select_layer` picks the mask with `mask` true, and the layer's pixels without it.
 - `tyrian.move_layer_by`, `tyrian.scale_layer`, `tyrian.rotate_layer` and `tyrian.flip_layer` change where a layer is on the canvas. (`tyrian.move_layer` changes which layers it is above.) Its mask goes along, and a group takes everything in it along. A fill layer is everywhere, so only its mask can.
-- Scaling and turning keep the point `x`, `y` of the canvas in place, and a flip the line at `at`. They have no default, because these commands do not know how large the canvas or what is on the layer is. A `height` of 0 is the same factor as `width`. `degrees` go clockwise.
+- Scaling and turning keep the point `x`, `y` of the canvas in place, and a flip the line at `at`. They have no default. A `height` of 0 is the same factor as `width`. `degrees` go clockwise.
 - The painted pixels do not change (hadal ADR-058). However often a layer is scaled and turned, the canvas is made from them in one step, with the `sampling` of the last change. Changes that undo each other leave nothing behind.
-- `tyrian.reset_layer` undoes all scaling, turning and flipping of a layer. It stays where `tyrian.move_layer_by` put it.
+- `tyrian.reset_layer` undoes all scaling, turning and flipping of a layer. It stays where `tyrian.move_layer_by` put it, and what was done to the whole image stays too.
+- `tyrian.crop`, `tyrian.resize_canvas`, `tyrian.resize_image`, `tyrian.rotate_image` and `tyrian.flip_image` change the canvas and take every layer, mask and stroke along. They need no layer.
+- Nothing is lost by them. What `tyrian.crop` or a smaller canvas cuts off is out of sight, and shows again on a larger canvas. A crop may reach past the canvas, which adds empty space.
+- `anchor` says what of the picture stays in place when the canvas changes size: `center` (the default), `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left` or `bottom-right`.
+- `tyrian.resize_image` keeps the proportions when only one of `width` and `height` is given.
+- `tyrian.rotate_image` makes the canvas as large as the turned picture needs. The corners are empty.
+- A canvas has at least one pixel and at most 134 megapixels.
 - Colours are sRGB. In a linear-light document they are converted. In one with another colour profile the numbers are used as they are, which is a little off.
 - An edit the engine could not take, such as clipping the lowest layer, is refused and changes nothing.
 
 Tyrian's documents also take the shell's command set `brush` (hadal `docs/commands/brush.md`). What `brush.stroke` does here:
 
 - It paints on the pixels of the layer it names, hidden or not. Groups and fill layers have no pixels and are refused. With `mask` 0 it paints on the layer's mask, which groups and fill layers can have too.
-- A layer or a mask that is scaled, turned or flipped is refused: a brush does not follow that yet. One that is only moved is fine.
+- A layer or a mask that is scaled, turned or flipped is refused: a brush does not follow that yet. One that is only moved is fine. The same goes for a layer that changed with the whole image, except by a crop or a new canvas size: paint on a new layer then.
+- A stroke ends at the edge of the canvas it was painted on, also when the canvas is larger later.
 - On a mask only the brightness of a colour counts: black hides, white shows, and grey does so in part, as the plain sRGB number in every document. The eraser hides. The mode `behind` is refused.
 - With the mouse a stroke goes on the selected layer or its mask, whichever is picked. A mask that is switched off is refused, and a layer that does not show, itself or through its group, is refused.
 - The strokes are part of the layer or the mask. Undo and redo put back the pixels that were there, from up to 512 MiB of them for each document. Past that a layer or a mask is painted again from its strokes, which looks the same and takes longer.

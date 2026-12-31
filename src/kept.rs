@@ -149,12 +149,16 @@ fn digests(strokes: &Strokes) -> Vec<String> {
     let hex = |d: Sha256| d.finalize().iter().map(|b| format!("{b:02x}")).collect();
     strokes
         .painted()
-        .map(|Painted { stroke, at }| {
+        .map(|Painted { stroke, at, canvas }| {
             add_stroke(&mut all, stroke);
             // Left out where it says nothing, so that documents from before layers could move still fit.
             if *at != [0, 0] {
                 all.update(b"at");
                 at.iter().for_each(|v| all.update(v.to_le_bytes()));
+            }
+            if let Some(size) = canvas {
+                all.update(b"canvas");
+                size.iter().for_each(|v| all.update(v.to_le_bytes()));
             }
             hex(all.clone())
         })
@@ -198,12 +202,12 @@ mod tests {
 
     /// An image with a masked layer on it: three strokes on the layer, one on the mask and one on the image.
     fn document(folder: &str) -> Layers {
-        let mut l = Layers::of_image();
+        let mut l = Layers::of_image("a.png");
         l.add(abyss_hadal_port_raster::Content::pixels([0, 0]), "", -1, 0).unwrap();
         l.add_mask(2).unwrap();
-        l.set(1, |e| e.strokes.push(stroke(9.0, &format!("{folder}/a.png")), [0, 0])).unwrap();
-        l.set(2, |e| (0..3u8).for_each(|x| e.strokes.push(stroke(x.into(), &format!("{folder}/a.png")), [0, 0]))).unwrap();
-        l.set(2, |e| e.mask_strokes.push(stroke(7.0, &format!("{folder}/b.png")), [0, 0])).unwrap();
+        l.set(1, |e| e.strokes.push(stroke(9.0, &format!("{folder}/a.png")), [0, 0], None)).unwrap();
+        l.set(2, |e| (0..3u8).for_each(|x| e.strokes.push(stroke(x.into(), &format!("{folder}/a.png")), [0, 0], None))).unwrap();
+        l.set(2, |e| e.mask_strokes.push(stroke(7.0, &format!("{folder}/b.png")), [0, 0], None)).unwrap();
         l
     }
 
@@ -255,11 +259,11 @@ mod tests {
 
         // One stroke more is still on the way; another one is not, but the moment before it is.
         let mut more = want.clone();
-        more.set(2, |e| e.strokes.push(stroke(5.0, "x"), [0, 0])).unwrap();
+        more.set(2, |e| e.strokes.push(stroke(5.0, "x"), [0, 0], None)).unwrap();
         assert_eq!(read_bytes(&bytes, &more, Depth::U8).unwrap().len(), 4);
-        let mut other = Layers::of_image();
+        let mut other = Layers::of_image("a.png");
         other.add(abyss_hadal_port_raster::Content::pixels([0, 0]), "", -1, 0).unwrap();
-        other.set(2, |e| [0.0, 1.5, 2.0].map(|x| e.strokes.push(stroke(x, "a.png"), [0, 0])).iter().for_each(drop)).unwrap();
+        other.set(2, |e| [0.0, 1.5, 2.0].map(|x| e.strokes.push(stroke(x, "a.png"), [0, 0], None)).iter().for_each(drop)).unwrap();
         let got = read_bytes(&bytes, &other, Depth::U8).unwrap();
         assert_eq!(got.iter().map(|(_, s, _)| s.len()).collect::<Vec<_>>(), [1]);
     }

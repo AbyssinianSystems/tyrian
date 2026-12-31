@@ -3,8 +3,8 @@
 
 //! Tyrian, the raster editor of Hadal, built on hadal's app crate (hadal ADR-062).
 //!
-//! An image file opens as the bottom layer of a document. The document's state is its layers and
-//! groups, where they are, their masks, and the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
+//! An image file opens as the bottom layer of a document. The document's state is how large its
+//! canvas is, its layers and groups, where they are, their masks, and the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
 //! ([`RasterEngine`]); files are read and written by Hadal ([`Images`]).
 
 mod commands;
@@ -61,7 +61,7 @@ impl App for Tyrian {
 
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
-        4
+        5
     }
 
     fn commands(&self, r: &mut Commands<Layers>) {
@@ -80,8 +80,8 @@ impl App for Tyrian {
         Some(engine::EXPORT_TYPE)
     }
 
-    fn new_doc(&self, _source: &Path) -> Layers {
-        Layers::of_image()
+    fn new_doc(&self, source: &Path) -> Layers {
+        Layers::of_image(source)
     }
 
     fn show(&self, doc: &Layers) -> Shown {
@@ -90,6 +90,10 @@ impl App for Tyrian {
 
     fn choices(&self, doc: &Layers, source: &str) -> Choices {
         commands::choices(doc, source)
+    }
+
+    fn crop(&self) -> Option<&'static str> {
+        Some(commands::CROP)
     }
 
     fn painter(&self) -> Option<&dyn Painter<Layers>> {
