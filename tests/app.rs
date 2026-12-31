@@ -1386,7 +1386,7 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     let (mut s, _) = shell();
     open(&mut s, &picture(d.path()));
     let float = Value::Float;
-    let mut states = vec![(layers(&s).clone(), shown(&s))];
+    let mut states = vec![(layers(&s), shown(&s))];
     let edits = [
         move_by(1, 40, -25),
         around("tyrian.scale_layer", 1, &[("width", float(0.7))]),
@@ -1405,7 +1405,7 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     for edit in edits {
         s.run(&edit).unwrap_or_else(|e| panic!("{}: {e}", edit.id));
         check(&s, &format!("{edit:?}"));
-        states.push((layers(&s).clone(), shown(&s)));
+        states.push((layers(&s), shown(&s)));
     }
     assert!(states.windows(2).filter(|w| w[0].1 == w[1].1).count() <= 2, "only grouping shows nothing");
     // 40, -25 and then -30, 10.
@@ -1413,11 +1413,11 @@ fn layers_move_scale_turn_and_flip_as_the_reference_shows() {
     assert_eq!((left, layers(&s).entry(1).unwrap().is_transformed()), (Some([10, -15]), false));
     for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
         run(&mut s, "history.undo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "undo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "undo to {n}");
     }
     for (n, (state, pixels)) in states.iter().enumerate().skip(1) {
         run(&mut s, "history.redo", &[]);
-        assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n}");
+        assert!(layers(&s) == *state && shown(&s) == *pixels, "redo to {n}");
     }
 }
 
@@ -1474,7 +1474,7 @@ fn strokes_stay_on_a_layer_that_moves() {
     s.run(&move_by(2, -5, 7)).unwrap();
     s.run(&around("tyrian.rotate_layer", 2, &[("degrees", Value::Float(20.0))])).unwrap();
     s.run(&around("tyrian.scale_layer", 2, &[("width", Value::Float(1.3))])).unwrap();
-    let (state, before) = (layers(&s).clone(), shown(&s));
+    let (state, before) = (layers(&s), shown(&s));
 
     // It is refused while it is turned, by hand and by command, and says what helps.
     let at = points(2, 60.0);
@@ -1506,7 +1506,7 @@ fn a_layer_that_cannot_move_says_why() {
     open(&mut s, &picture(d.path()));
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0")), ("name", text("Sky"))]);
     run(&mut s, "tyrian.add_group", &[("name", text("Set"))]);
-    let before = layers(&s).clone();
+    let before = layers(&s);
     let float = Value::Float;
     let wide = |w: f64, more: &[(&str, Value)]| around("tyrian.scale_layer", 1, &[&[("width", float(w))], more].concat());
     for (edit, why) in [
@@ -1527,7 +1527,7 @@ fn a_layer_that_cannot_move_says_why() {
         let e = s.run(&edit).unwrap_err().to_string();
         assert!(e.contains(why), "{edit:?}: {e}");
     }
-    assert_eq!((layers(&s), s.history().0.len()), (&before, 2));
+    assert_eq!((layers(&s), s.history().0.len()), (before, 2));
     let (samplings, picked) = offered(&s, "tyrian.scale_layer", "sampling");
     assert_eq!((samplings.len(), picked), (3, Some(text("cubic"))));
     assert_eq!(offered(&s, "tyrian.flip_layer", "direction").0.len(), 2);
