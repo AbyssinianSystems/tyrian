@@ -5,7 +5,7 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
-use abyss_hadal_app::link;
+use abyss_hadal_app::{Peek, link_and_peek};
 use abyss_hadal_core::{Config, Invocation, Shell, Value};
 use abyss_hadal_port_image::ImagePort;
 use abyss_hadal_port_image_host::ImageHost;
@@ -39,6 +39,7 @@ impl Handler<RasterPort> for Counted {
 /// A shell that journals, as the window's does, and how many strokes its engine painted.
 struct Test {
     s: Shell,
+    docs: Peek<Layers>,
     painted: Arc<AtomicUsize>,
 }
 
@@ -54,9 +55,10 @@ impl Test {
         let image = || Launch::InProcess(Arc::new(|| Box::new(ImageEngine::new(false, None)) as Box<dyn Handler<ImagePort>>));
         let images = Arc::new(ImageHost::new(move || Ok(image())));
         let config = Config { documents_dir: Some(dir.join("state")), journal: true, ..Config::default() };
-        let (s, warning) = Shell::new(config, vec![link(Tyrian::new(raster, images))]);
+        let (app, docs) = link_and_peek(Tyrian::new(raster, images));
+        let (s, warning) = Shell::new(config, vec![app]);
         assert_eq!(warning, None);
-        Test { s, painted }
+        Test { s, docs, painted }
     }
 
     fn run(&mut self, id: &str, args: &[(&str, Value)]) -> String {
@@ -270,7 +272,7 @@ fn going_back_after_opening_paints_little() {
         t.run("history.undo", &[]);
         assert!(t.painted() <= back, "{back} strokes back");
     }
-    assert_eq!(t.s.active_doc().unwrap().state_as::<Layers>().unwrap().entries()[0].strokes.len(), 20);
+    assert_eq!(t.docs.state(t.s.docs().active_id().unwrap()).unwrap().entries()[0].strokes.len(), 20);
 }
 
 /// `cargo test --release --test saving -- --ignored --nocapture time_to`
