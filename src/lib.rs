@@ -4,7 +4,7 @@
 //! Tyrian, the raster editor of Hadal, built on hadal's app crate (hadal ADR-062).
 //!
 //! An image file opens as the bottom layer of a document. The document's state is how large its
-//! canvas is, its layers and groups, where they are, their masks, and the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
+//! canvas is, its layers and groups, where they are, their masks, the strokes painted on them and what is selected ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
 //! ([`RasterEngine`]); files are read and written by Hadal ([`Images`]).
 
 mod commands;
@@ -17,6 +17,7 @@ mod moving;
 mod painting;
 mod panel;
 mod placing;
+mod selecting;
 mod thumbnails;
 
 pub use commands::{blend_label, blend_modes};
@@ -24,7 +25,7 @@ pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
 pub use painting::Strokes;
 
-use abyss_hadal_app::{App, Choices, Commands, ExportType, Images, Painter, PortEngine, Shown};
+use abyss_hadal_app::{App, Choices, Commands, ExportType, Images, Painter, PortEngine, Selects, Shown};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -64,7 +65,7 @@ impl App for Tyrian {
 
     /// `docs/commands/tyrian.md` lists them.
     fn commands_version(&self) -> u32 {
-        7
+        8
     }
 
     fn commands(&self, r: &mut Commands<Layers>) {
@@ -101,6 +102,10 @@ impl App for Tyrian {
 
     fn place(&self) -> Option<&'static str> {
         Some(commands::PLACE)
+    }
+
+    fn selects(&self) -> Option<Selects> {
+        Some(selecting::SELECTS)
     }
 
     fn painter(&self) -> Option<&dyn Painter<Layers>> {

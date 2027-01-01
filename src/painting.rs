@@ -9,10 +9,12 @@ use crate::layers::{Entry, Layers, MASK};
 use crate::merging::Merged;
 use crate::moving::transform_of;
 use crate::placing::Placed;
+use crate::selecting::Region;
 use abyss_hadal_app::{Images, Painter};
-use abyss_hadal_port_raster::{BrushImage, Content, LayerId, LayerTiles, Plane, TILE, TileEdit};
+use abyss_hadal_port_raster::{BrushImage, Content, FillPaint, LayerId, LayerTiles, Plane, TILE, TileEdit};
 use brush_model::commands::Target;
 use brush_model::{Brush, MAX_IMAGE_EDGE, Mode, Setting, Setup, Stroke};
+use design_tokens::Rgba;
 use gpu_canvas::TILE_BYTES;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -22,7 +24,7 @@ use std::time::SystemTime;
 /// What strokes go on: the pixels of a layer, or its mask.
 pub(crate) type Place = (LayerId, Plane);
 
-/// The strokes on a layer or a mask, oldest first. Cheap to clone, and to compare with one it was cloned from:
+/// The strokes and fills on a layer or a mask, oldest first. Cheap to clone, and to compare with one it was cloned from:
 /// the shell does both for every engine request. The colours of their brushes are sRGB whatever the
 /// document's are.
 #[derive(Clone, Default)]
@@ -42,6 +44,8 @@ pub(crate) enum Origin {
     /// A picture of its own.
     Placed(Arc<Placed>),
     Merged(Arc<Merged>),
+    /// What was selected when it became a mask.
+    Selected(Region),
 }
 
 impl PartialEq for Origin {
@@ -50,19 +54,37 @@ impl PartialEq for Origin {
             (Origin::Nothing, Origin::Nothing) | (Origin::Image, Origin::Image) => true,
             (Origin::Placed(a), Origin::Placed(b)) => a == b,
             (Origin::Merged(a), Origin::Merged(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Origin::Selected(a), Origin::Selected(b)) => a == b,
             _ => false,
         }
     }
 }
 
+/// What paint was put on.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Nearly all are strokes, and each is behind an `Arc`.
+pub(crate) enum Mark {
+    Stroke(Stroke),
+    /// The whole canvas, as far as it is selected.
+    Fill(FillPaint),
+}
+
+impl From<Stroke> for Mark {
+    fn from(s: Stroke) -> Mark {
+        Mark::Stroke(s)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Painted {
-    pub stroke: Stroke,
+    pub mark: Mark,
     /// Where the layer or the mask was on the canvas. The stroke's points are on the canvas, so when it is
     /// painted again after a move, it has to be from there.
     pub at: [i32; 2],
     /// How large the canvas was, which nothing is painted past. `None`: as large as the opened image.
     pub canvas: Option<[u32; 2]>,
+    /// What was selected on it, which it stays inside.
+    pub within: Option<Region>,
 }
 
 impl Painted {
@@ -95,13 +117,18 @@ impl Strokes {
         &self.from
     }
 
-    pub(crate) fn is_merged(&self) -> bool {
-        matches!(self.from, Origin::Merged(_))
+    pub(crate) fn selected(from: Region) -> Strokes {
+        Strokes { from: Origin::Selected(from), ..Strokes::default() }
     }
 
-    /// Whether its pixels had to be made: by strokes, or by merging.
+    /// Whether the engine has to make what is there before the first stroke.
+    pub(crate) fn starts_made(&self) -> bool {
+        matches!(self.from, Origin::Merged(_) | Origin::Selected(_))
+    }
+
+    /// Whether its pixels had to be made, by strokes or before them.
     pub(crate) fn is_made(&self) -> bool {
-        !self.is_empty() || self.is_merged()
+        !self.is_empty() || self.starts_made()
     }
 
     pub fn len(&self) -> usize {
@@ -112,16 +139,17 @@ impl Strokes {
         self.list.is_empty()
     }
 
+    /// Without the fills.
     pub fn iter(&self) -> impl Iterator<Item = &Stroke> {
-        self.painted().map(|p| &p.stroke)
+        self.painted().filter_map(|p| if let Mark::Stroke(s) = &p.mark { Some(s) } else { None })
     }
 
     pub(crate) fn painted(&self) -> impl Iterator<Item = &Painted> {
         self.list.iter().map(|p| &**p)
     }
 
-    pub(crate) fn push(&mut self, stroke: Stroke, at: [i32; 2], canvas: Option<[u32; 2]>) {
-        Arc::make_mut(&mut self.list).push(Arc::new(Painted { stroke, at, canvas }));
+    pub(crate) fn push(&mut self, painted: Painted) {
+        Arc::make_mut(&mut self.list).push(Arc::new(painted));
     }
 
     pub(crate) fn first(&self, n: usize) -> Strokes {
@@ -232,7 +260,8 @@ impl Painter<Layers> for Tyrian {
     }
 
     fn paint(&self, layers: &mut Layers, target: Target, stroke: Stroke) -> Result<(), String> {
-        let canvas = layers.canvas();
+        let (canvas, within) = (layers.canvas(), layers.region.clone());
+        let painted = |stroke, at| Painted { mark: Mark::Stroke(stroke), at, canvas, within };
         let entry = layers.entry(target.layer).ok_or_else(|| format!("no layer {}", target.layer))?;
         let id = i64::try_from(target.layer).map_err(|_| format!("no layer {}", target.layer))?;
         layers.check_free(entry)?;
@@ -241,7 +270,7 @@ impl Painter<Layers> for Tyrian {
             let at = place(entry, Plane::Pixels)?;
             let Stroke { setup, points } = stroke;
             let stroke = Stroke { setup: keeping_alpha(setup, entry)?, points };
-            return layers.set(id, |e| e.strokes.push(stroke, at, canvas));
+            return layers.set(id, |e| e.strokes.push(painted(stroke, at)));
         };
         if !entry.has_mask() || Plane::Mask(mask) != MASK {
             return Err(format!("layer {id} (`{}`) has no mask {mask}", entry.name));
@@ -255,7 +284,35 @@ impl Painter<Layers> for Tyrian {
         let at = place(entry, MASK)?;
         let Stroke { setup, points } = stroke;
         let stroke = Stroke { setup: for_mask(setup, entry.is_mask_inverted()), points };
-        layers.set(id, |e| e.mask_strokes.push(stroke, at, canvas))
+        layers.set(id, |e| e.mask_strokes.push(painted(stroke, at)))
+    }
+}
+
+impl Layers {
+    /// Puts a colour on a layer or on its mask, over the whole canvas or what is selected of it.
+    pub(crate) fn fill(&mut self, id: i64, on_mask: bool, color: Rgba) -> Result<(), String> {
+        let (canvas, within) = (self.canvas(), self.region.clone());
+        let entry = &self.entries()[self.position(id)?];
+        self.check_free(entry)?;
+        if color.a == 0 {
+            return Err("that colour is see-through: a fill with it changes nothing".into());
+        }
+        let [r, g, b, opacity] = [color.r, color.g, color.b, color.a].map(|v| f32::from(v) / 255.0);
+        let mut paint = FillPaint { color: [r, g, b], opacity, mode: Mode::Paint };
+        if on_mask && !entry.has_mask() {
+            return Err(format!("{} has no mask", entry.called()));
+        }
+        if !on_mask {
+            paintable(entry)?;
+            if entry.alpha_locked {
+                paint.mode = Mode::Inside;
+            }
+        } else if entry.is_mask_inverted() {
+            paint.color = paint.color.map(|v| 1.0 - v);
+        }
+        let at = place(entry, if on_mask { MASK } else { Plane::Pixels })?;
+        let painted = Painted { mark: Mark::Fill(paint), at, canvas, within };
+        self.set(id, |e| if on_mask { e.mask_strokes.push(painted) } else { e.strokes.push(painted) })
     }
 }
 
@@ -378,10 +435,15 @@ mod tests {
     use super::*;
     use brush_model::Point;
 
+    fn at(x: f32, at: [i32; 2], canvas: Option<[u32; 2]>) -> Painted {
+        let stroke = Stroke { points: vec![Point::new(x, 0.0, 0.0)], ..Stroke::default() };
+        Painted { mark: stroke.into(), at, canvas, within: None }
+    }
+
     fn strokes(xs: &[u8]) -> Strokes {
         let mut out = Strokes::default();
         for x in xs {
-            out.push(Stroke { points: vec![Point::new(f32::from(*x), 0.0, 0.0)], ..Stroke::default() }, [0, 0], None);
+            out.push(at(f32::from(*x), [0, 0], None));
         }
         out
     }
@@ -396,10 +458,10 @@ mod tests {
         assert!(!a.starts_with(&strokes(&[2])) && !strokes(&[1, 2]).starts_with(&a));
         assert_eq!((a.first(2), a.first(3)), (strokes(&[1, 2]), a));
         let mut moved = strokes(&[1, 2]);
-        moved.push(strokes(&[3]).iter().next().unwrap().clone(), [4, 0], None);
+        moved.push(at(3.0, [4, 0], None));
         assert_ne!(moved, strokes(&[1, 2, 3]), "the same stroke on a layer that was elsewhere");
         let mut cropped = strokes(&[1, 2]);
-        cropped.push(strokes(&[3]).iter().next().unwrap().clone(), [0, 0], Some([5, 5]));
+        cropped.push(at(3.0, [0, 0], Some([5, 5])));
         assert_ne!(cropped, strokes(&[1, 2, 3]), "or on another canvas");
     }
 
