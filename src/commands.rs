@@ -6,6 +6,7 @@
 
 use crate::layers::{Entry, How, Layers};
 use crate::moving::Change;
+use crate::selecting;
 use abyss_hadal_app::{Args, Choice, Choices, CommandSpec, Commands, Images, Kind, NewFile, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
 use abyss_hadal_port_raster::{BlendMode, Content, MaskStep, Sampling};
@@ -14,11 +15,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpec {
+pub(crate) fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpec {
     CommandSpec::new(id, title, Kind::Edit).needs_document().menu("Image").help(help)
 }
 
-fn layer() -> ParamSpec {
+pub(crate) fn layer() -> ParamSpec {
     ParamSpec::required("layer", ParamKind::Int { min: Some(1), max: None }, "The layer's id: 1 is the opened image").choices(LAYERS)
 }
 
@@ -109,6 +110,7 @@ pub(crate) fn choices(layers: &Layers, source: &str) -> Choices {
         SAMPLINGS => vec![word("cubic", "Cubic: sharp"), word("linear", "Linear: soft"), word("nearest", "Nearest: hard pixels")],
         ANCHORS => SIDES.iter().map(|(name, label, _)| word(name, label)).collect(),
         DIRECTIONS => vec![word("horizontal", "Left and right"), word("vertical", "Top and bottom")],
+        selecting::JOINS => return selecting::joins(),
         _ => vec![],
     };
     Choices { list, picked }
@@ -132,7 +134,7 @@ fn named(layers: &Layers, keep: fn(&Entry) -> bool) -> Vec<Choice> {
 }
 
 /// Without a layer there is none to name.
-fn has_layers(l: &Layers) -> Result<(), String> {
+pub(crate) fn has_layers(l: &Layers) -> Result<(), String> {
     if l.entries().is_empty() { Err("this document has no layers".into()) } else { Ok(()) }
 }
 
@@ -191,7 +193,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         |l, a| l.add(Content::Group { isolated: false }, a.text("name"), a.int("above"), a.int("group")).map(drop),
     );
     r.register(
-        edit("tyrian.add_fill_layer", "Add fill layer", "Adds a layer of one colour")
+        edit("tyrian.add_fill_layer", "Add fill layer", "Adds a layer of one colour, with a mask of what is selected if something is")
             .param(ParamSpec::required("color", ParamKind::Color, "sRGB RRGGBB or RRGGBBAA, with or without #"))
             .param(name())
             .param(above())
@@ -199,8 +201,18 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         |l, a| {
             let c = Rgba::parse(a.text("color")).ok_or("bad colour")?;
             let fill = Content::Fill([c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0));
-            l.add(fill, a.text("name"), a.int("above"), a.int("group")).map(drop)
+            let id = l.add(fill, a.text("name"), a.int("above"), a.int("group"))?;
+            let Some(region) = l.region.clone() else { return Ok(()) };
+            l.set(id as i64, |e| (e.layer.mask, e.mask_strokes) = selecting::selected_mask(region))
         },
+    );
+    r.register_when(
+        edit("tyrian.fill", "Fill", "Puts a colour on a layer, or on its mask: on all of the canvas, or on what is selected")
+            .param(layer())
+            .param(ParamSpec::required("color", ParamKind::Color, "sRGB RRGGBB or RRGGBBAA, with or without #"))
+            .param(ParamSpec::optional("mask", ParamKind::Bool, Value::Bool(false), "Fill the layer's mask instead of its pixels")),
+        has_layers,
+        |l, a| l.fill(a.int("layer"), a.bool("mask"), Rgba::parse(a.text("color")).ok_or("bad colour")?),
     );
     r.register_when(
         edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
@@ -289,6 +301,7 @@ pub fn register(r: &mut Commands<Layers>, images: &Arc<dyn Images>) {
         |l, a| l.look(a.int("layer"), |e| e.layer.clip = a.bool("clip")),
     );
     register_together(r);
+    selecting::register(r);
     register_places(r);
     register_place(r, images_too);
     register_image(r, images_too);

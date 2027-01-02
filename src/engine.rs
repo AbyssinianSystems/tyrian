@@ -15,17 +15,18 @@ use crate::kept;
 use crate::layers::{Layers, is_mask_inverted};
 use crate::merging::Merged;
 use crate::moving::transform_of;
-use crate::painting::{Moments, Origin, Painted, Pictures, Place, Strokes, changes, for_mask, keeping_alpha};
+use crate::painting::{Mark, Moments, Origin, Painted, Pictures, Place, Strokes, changes, for_mask, keeping_alpha};
 use crate::placing::Ready;
+use crate::selecting::{Region, Regions, Shown, Step};
 use crate::thumbnails::{Subject, picture};
 use abyss_hadal_app::{
-    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ExportTo, ImageData, Images, Kept, LiveStroke, PortEngine, Pyramid,
-    Thumbnail, Thumbnails,
+    Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, ExportTo, ImageData, Images, Kept, LiveStroke, Outline, PortEngine,
+    Pyramid, Thumbnail, Thumbnails,
 };
 use abyss_hadal_port_image::{Colour, Depth as FileDepth};
 use abyss_hadal_port_raster::{
     ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, Layer, LayerId, LayerTiles, MaskSource, MaskStep, Plane, RasterClient,
-    RasterDoc, RasterPort, Rect, TILE, tile_grid, tiles_under,
+    RasterDoc, RasterPort, Rect, SelectionTiles, TILE, outline, tile_grid, tiles_under,
 };
 use brush_model::commands::Target;
 use brush_model::{Setup, Stroke};
@@ -94,6 +95,12 @@ struct Held {
     painted: BTreeMap<Place, Strokes>,
     /// The stroke that is open in `doc`.
     open: Option<Open>,
+    /// What is selected in `doc`. `None` if that is not known.
+    region: Option<Option<Region>>,
+    /// What selections that were made before look like.
+    regions: Regions,
+    /// The selection whose outline the canvas has.
+    outlined: Option<(Option<Region>, Outline)>,
     moments: Moments,
     /// The pictures placed in it.
     placed: Ready,
@@ -208,6 +215,9 @@ impl RasterEngine {
             doc: None,
             painted: BTreeMap::new(),
             open: None,
+            region: None,
+            regions: Regions::default(),
+            outlined: None,
             moments: Moments::default(),
             placed: Ready::default(),
             stale: BTreeSet::new(),
@@ -234,11 +244,13 @@ impl RasterEngine {
             held.forget();
             (held.spec.width, held.spec.height) = size;
             held.doc = Some(block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?);
+            held.region = Some(None);
             held.stale = tiles_under(size, 0, &[[0, 0, size.0, size.1]]).into_iter().collect();
         }
         let deltas = deltas(held.doc.as_ref().expect("just set").graph(), &graph);
         // The document takes no other edit while a stroke is open.
-        let goes_on = |o: &Open| live.is_some_and(|l| l.id == o.id) && deltas.is_empty() && held.has_painted(want);
+        let goes_on =
+            |o: &Open| live.is_some_and(|l| l.id == o.id) && deltas.is_empty() && held.has_painted(want) && held.has_selected(want);
         if !held.open.as_ref().is_some_and(goes_on) {
             hand.close_stroke(held, want)?;
         }
@@ -251,6 +263,9 @@ impl RasterEngine {
         for (place, strokes) in want.places() {
             hand.bring_strokes(held, place, strokes)?;
         }
+        hand.bring_region(held, want.region.as_ref())?;
+        let outline = held.outline(want, docs);
+        docs.set_outline(id, outline);
         if let Some(live) = live
             && let Err(e) = hand.follow(held, want, live)
         {
@@ -322,7 +337,7 @@ impl From<Refused> for String {
 impl Held {
     /// The adapter's copy is gone.
     fn forget(&mut self) {
-        (self.doc, self.open) = (None, None);
+        (self.doc, self.open, self.region) = (None, None, None);
         self.painted.clear();
     }
 
@@ -333,6 +348,25 @@ impl Held {
     /// Whether `doc` has the strokes of every layer, besides one that is open.
     fn has_painted(&self, want: &Layers) -> bool {
         want.places().all(|(place, strokes)| self.painted.get(&place).map_or(*strokes == Strokes::default(), |s| s == strokes))
+    }
+
+    fn has_selected(&self, want: &Layers) -> bool {
+        self.region.as_ref() == Some(&want.region)
+    }
+
+    /// Where the selection ends, which `doc` has already. Says so if it is one of nothing.
+    fn outline(&mut self, want: &Layers, docs: &mut EngineDocs<Layers>) -> Outline {
+        if let Some((_, outline)) = self.outlined.as_ref().filter(|(of, _)| *of == want.region) {
+            return outline.clone();
+        }
+        let (size, depth) = ([self.spec.width, self.spec.height], self.spec.depth);
+        let tiles = self.doc.as_ref().and_then(|d| d.selection());
+        if tiles.is_some_and(|t| t.is_empty()) {
+            docs.say("No pixel is selected, so paint changes nothing. Select none to paint everywhere.");
+        }
+        let made = Outline::new(tiles.map_or(vec![], |t| outline(size, depth, t, Outline::MAX_CORNERS)));
+        self.outlined = Some((want.region.clone(), made.clone()));
+        made
     }
 
     /// Notes what an edit changed. Until the engine has answered, anything can have.
@@ -377,12 +411,12 @@ impl Held {
         (changed || !had.is_empty()).then(|| self.thumbnails.iter().map(|(place, (_, t))| (target(*place), t.clone())).collect())
     }
 
-    /// What a layer is before its first stroke. Not for a merged one, which the engine makes.
+    /// What a layer is before its first stroke, if the engine does not have to make that.
     fn first(&mut self, images: &dyn Images, from: &Origin) -> Result<LayerTiles, String> {
         match from {
             Origin::Image => Ok(self.background.clone()),
             Origin::Placed(p) => self.placed.tiles(images, p, &self.spec),
-            Origin::Nothing | Origin::Merged(_) => Ok(LayerTiles::new()),
+            Origin::Nothing | Origin::Merged(_) | Origin::Selected(_) => Ok(LayerTiles::new()),
         }
     }
 
@@ -416,7 +450,9 @@ impl Hand<'_> {
         let before = held.painted.remove(&place).unwrap_or_default();
         let next = want.places().find(|(p, _)| *p == place).map(|(_, s)| s);
         let next = next.filter(|s| s.len() > before.len() && s.starts_with(&before));
-        let next = next.and_then(|s| Some((s.first(before.len() + 1), s.iter().nth(before.len())?)));
+        let next = next.and_then(|s| Some((s.first(before.len() + 1), s.painted().nth(before.len())?)));
+        let next = next.filter(|(_, p)| held.region.as_ref() == Some(&p.within));
+        let next = next.and_then(|(strokes, p)| if let Mark::Stroke(s) = &p.mark { Some((strokes, s)) } else { None });
         // As many points as were sent, because they only ever get more.
         let next = next.filter(|(_, s)| s.setup == *open.setup && s.points.len() >= open.sent);
         let Some((strokes, stroke)) = next else {
@@ -464,11 +500,12 @@ impl Hand<'_> {
         // Not known until all of this has worked.
         let there = held.painted.remove(&place).filter(|s| want.starts_with(s)).map(|s| s.len());
         let mut kept = held.moments.nearest(place, want).map(|(n, tiles)| (n, tiles.clone()));
-        if there.is_none()
-            && kept.is_none()
-            && let Origin::Merged(m) = want.from()
-        {
-            let tiles = self.merged(held, m)?;
+        if there.is_none() && kept.is_none() && want.starts_made() {
+            let tiles = match want.from() {
+                Origin::Merged(m) => self.merged(held, m)?,
+                Origin::Selected(r) => self.selected(held, r)?.into_iter().map(|((x, y), t)| ((x as i32, y as i32), t)).collect(),
+                Origin::Nothing | Origin::Image | Origin::Placed(_) => unreachable!("these are read"),
+            };
             held.moments.add(place, want.first(0), &LayerTiles::new(), tiles.clone());
             kept = Some((0, tiles));
         }
@@ -506,7 +543,7 @@ impl Hand<'_> {
     fn paint(&mut self, held: &mut Held, place: Place, want: &Strokes, run: &[(usize, &Painted)]) -> Result<(), String> {
         // Where it is now, if it has to go back to where a stroke was painted.
         let mut now = None;
-        for (i, Painted { stroke: Stroke { setup, points }, at, .. }) in run {
+        for (i, Painted { mark, at, within, .. }) in run {
             let tiles = held.tiles(place);
             let layer = held.doc().graph().layer(place.0).ok_or("a layer to paint on is gone")?;
             if layer.offset(place.1) != Some(*at) || layer.is_resampled(place.1) {
@@ -515,8 +552,21 @@ impl Hand<'_> {
                 now.get_or_insert(layer);
                 self.set_layer(held, there)?;
             }
-            self.begin(held, place, setup)?;
-            self.finish(held, points).map_err(failed)?;
+            self.bring_region(held, within.as_ref())?;
+            match mark {
+                Mark::Stroke(Stroke { setup, points }) => {
+                    self.begin(held, place, setup)?;
+                    self.finish(held, points).map_err(failed)?;
+                }
+                Mark::Fill(paint) => {
+                    let mut paint = *paint;
+                    if held.spec.color_space == ColorSpace::LinearSrgb && place.1 == Plane::Pixels {
+                        paint.color = paint.color.map(to_linear);
+                    }
+                    let changed = block(self.rt, self.client.fill(held.doc(), place.0, place.1, paint));
+                    held.settle(changed).map_err(failed)?;
+                }
+            }
             held.moments.add(place, want.first(i + 1), &tiles, held.tiles(place));
         }
         if let Some(layer) = now {
@@ -559,10 +609,10 @@ impl Hand<'_> {
     ) -> Result<T, String> {
         let doc = block(self.rt, self.client.create(spec.clone(), graph)).map_err(failed)?;
         let main = (held.doc.replace(doc), std::mem::replace(&mut held.spec, spec));
-        let state = (std::mem::take(&mut held.stale), std::mem::take(&mut held.painted));
+        let state = (std::mem::take(&mut held.stale), std::mem::take(&mut held.painted), held.region.replace(None));
         let done = f(self, held);
         let there = held.doc.take();
-        ((held.doc, held.spec), (held.stale, held.painted)) = (main, state);
+        ((held.doc, held.spec), (held.stale, held.painted, held.region)) = (main, state);
         if let Some(doc) = there {
             self.close(doc);
         }
@@ -579,12 +629,99 @@ impl Hand<'_> {
                 hand.bring_strokes(held, place, strokes)?;
             }
             let mut out = LayerTiles::new();
-            let all: Vec<_> = tiles_under((width, height), 0, &[[0, 0, width, height]]).into_iter().collect();
-            for wave in all.chunks(WAVE) {
-                let rendered = block(hand.rt, hand.client.render(held.doc(), 0, wave)).map_err(failed)?;
-                let there = rendered.into_iter().filter(|(_, px)| px.iter().any(|b| *b != 0));
-                out.extend(there.map(|((x, y), px)| ((x as i32, y as i32), px)));
+            hand.render(held, |((x, y), px)| {
+                if px.iter().any(|b| *b != 0) {
+                    out.insert((x as i32, y as i32), px);
+                }
+            })?;
+            Ok(out)
+        })
+    }
+
+    /// Renders all of the document at hand.
+    fn render(&self, held: &mut Held, mut take: impl FnMut(CanvasTile)) -> Result<(), String> {
+        let size = (held.spec.width, held.spec.height);
+        let all: Vec<_> = tiles_under(size, 0, &[[0, 0, size.0, size.1]]).into_iter().collect();
+        for wave in all.chunks(WAVE) {
+            block(self.rt, self.client.render(held.doc(), 0, wave)).map_err(failed)?.into_iter().for_each(&mut take);
+        }
+        Ok(())
+    }
+
+    /// Selects in the document at hand what `want` selects: from what it has, or the nearest step that is kept,
+    /// and then by taking the steps that are left.
+    fn bring_region(&mut self, held: &mut Held, want: Option<&Region>) -> Result<(), String> {
+        if held.region.as_ref().is_some_and(|has| has.as_ref() == want) {
+            return Ok(());
+        }
+        let mut steps = vec![];
+        let mut from = None;
+        for region in want.into_iter().flat_map(Region::steps) {
+            if matches!(&held.region, Some(Some(has)) if has == region) {
+                from = Some(None);
+                break;
             }
+            if let Some(tiles) = held.regions.get(region) {
+                from = Some(Some((region, tiles)));
+                break;
+            }
+            steps.push(region);
+        }
+        match from {
+            Some(None) => {}
+            Some(Some((region, tiles))) => self.set_selection(held, Some(region), Some(tiles))?,
+            None => self.set_selection(held, None, None)?,
+        }
+        for region in steps.into_iter().rev() {
+            match &region.step {
+                Step::Do(step) => {
+                    block(self.rt, self.client.select(held.doc(), step.clone())).map_err(failed)?;
+                    held.region = Some(Some(region.clone()));
+                }
+                Step::Mask(mask) => {
+                    let tiles = self.seen_through(held, mask)?;
+                    self.set_selection(held, Some(region), Some(tiles))?;
+                }
+            }
+            let tiles = held.doc().selection().cloned().unwrap_or_default();
+            held.regions.add(region.clone(), tiles);
+        }
+        Ok(())
+    }
+
+    fn set_selection(&self, held: &mut Held, region: Option<&Region>, tiles: Option<SelectionTiles>) -> Result<(), String> {
+        // Not known until it has worked.
+        held.region = None;
+        block(self.rt, self.client.set_selection(held.doc(), tiles)).map_err(failed)?;
+        held.region = Some(region.cloned());
+        Ok(())
+    }
+
+    /// What `region` selects, on the canvas it was made on.
+    fn selected(&mut self, held: &mut Held, region: &Region) -> Result<SelectionTiles, String> {
+        if let Some(tiles) = held.regions.get(region) {
+            return Ok(tiles);
+        }
+        let (width, height) = region.canvas_or(held.file);
+        let spec = DocSpec { width, height, ..held.spec.clone() };
+        self.aside(held, spec, Graph::default(), |hand, held| {
+            hand.bring_region(held, Some(region))?;
+            Ok(held.doc().selection().cloned().unwrap_or_default())
+        })
+    }
+
+    /// How much a mask shows of each pixel, as a selection.
+    fn seen_through(&mut self, held: &mut Held, mask: &Shown) -> Result<SelectionTiles, String> {
+        let bytes = held.spec.depth.sample_bytes();
+        self.aside(held, held.spec.clone(), mask.graph(), |hand, held| {
+            hand.bring_strokes(held, mask.place(), &mask.strokes)?;
+            let mut out = SelectionTiles::new();
+            hand.render(held, |(at, px)| {
+                let alpha: Vec<u8> = px.chunks_exact(4 * bytes).flat_map(|px| &px[3 * bytes..]).copied().collect();
+                if alpha.iter().any(|b| *b != 0) {
+                    out.insert(at, alpha.into());
+                }
+            })?;
             Ok(out)
         })
     }

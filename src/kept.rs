@@ -10,7 +10,8 @@
 
 use crate::layers::{BACKGROUND, Layers};
 use crate::merging::Merged;
-use crate::painting::{Moments, Origin, Painted, Place, Strokes, changes};
+use crate::painting::{Mark, Moments, Origin, Painted, Place, Strokes, changes};
+use crate::selecting::{Region, describe};
 use abyss_hadal_app::Kept;
 use abyss_hadal_port_raster::{Depth, LayerId, LayerTiles, Plane, check_tile_position};
 use brush_model::text::{write_brush, write_symmetry};
@@ -36,7 +37,8 @@ struct Header {
 }
 
 /// The tiles of a layer or a mask after its first `strokes` strokes, where they differ from what it was
-/// before the first: nothing, or the opened or placed picture. A merged layer has some without any strokes too.
+/// before the first: nothing, or the opened or placed picture. A merged layer and a mask from a selection have some
+/// without any strokes too.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     layer: u64,
@@ -77,7 +79,7 @@ pub(crate) fn write<'a>(
     };
     let nothing = LayerTiles::new();
     let before = |s: &Strokes| match s.from() {
-        Origin::Nothing | Origin::Merged(_) => Some(&nothing),
+        Origin::Nothing | Origin::Merged(_) | Origin::Selected(_) => Some(&nothing),
         from => first(from),
     };
     let painted = painted.iter().filter(|(_, s)| s.is_made());
@@ -137,7 +139,7 @@ pub(crate) fn read(
         let place = (LayerId(m.layer), m.mask.map_or(Plane::Pixels, Plane::Mask));
         let Some((strokes, digests)) = digests.get(&place) else { continue };
         // Painted by other strokes: someone changed the history in the file.
-        if digests.get(m.strokes) != Some(&m.digest) || !(m.strokes > 0 || strokes.is_merged()) {
+        if digests.get(m.strokes) != Some(&m.digest) || !(m.strokes > 0 || strokes.starts_made()) {
             continue;
         }
         // The layer itself says what is wrong with its picture.
@@ -174,10 +176,20 @@ fn digests(layer: LayerId, strokes: &Strokes) -> Vec<String> {
             all.update(b"merged");
             all.update(m.digest.get_or_init(|| hex(&of_merged(m))));
         }
+        Origin::Selected(r) => {
+            all.update(b"selected");
+            all.update(of_region(r));
+        }
     }
     let mut out = vec![hex(&all)];
-    for Painted { stroke, at, canvas } in strokes.painted() {
-        add_stroke(&mut all, stroke);
+    for Painted { mark, at, canvas, within } in strokes.painted() {
+        match mark {
+            Mark::Stroke(stroke) => add_stroke(&mut all, stroke),
+            Mark::Fill(paint) => {
+                all.update(b"fill");
+                all.update(format!("{paint:?}"));
+            }
+        }
         // Left out where it says nothing, so that documents from before layers could move still fit.
         if *at != [0, 0] {
             all.update(b"at");
@@ -187,9 +199,20 @@ fn digests(layer: LayerId, strokes: &Strokes) -> Vec<String> {
             all.update(b"canvas");
             size.iter().for_each(|v| all.update(v.to_le_bytes()));
         }
+        if let Some(region) = within {
+            all.update(b"within");
+            all.update(of_region(region));
+        }
         out.push(hex(&all));
     }
     out
+}
+
+fn of_region(region: &Region) -> &str {
+    region.digest.get_or_init(|| {
+        let strokes = |layer, s: &Strokes| digests(layer, s).pop().expect("there is always one");
+        Sha256::digest(describe(region, strokes)).iter().map(|b| format!("{b:02x}")).collect()
+    })
 }
 
 fn of_merged(m: &Merged) -> Sha256 {
@@ -241,14 +264,18 @@ mod tests {
         s
     }
 
+    fn painted(stroke: Stroke) -> Painted {
+        Painted { mark: stroke.into(), at: [0, 0], canvas: None, within: None }
+    }
+
     /// An image with a masked layer on it: three strokes on the layer, one on the mask and one on the image.
     fn document(folder: &str) -> Layers {
         let mut l = Layers::of_image("a.png");
         l.add(abyss_hadal_port_raster::Content::pixels([0, 0]), "", -1, 0).unwrap();
         l.add_mask(2).unwrap();
-        l.set(1, |e| e.strokes.push(stroke(9.0, &format!("{folder}/a.png")), [0, 0], None)).unwrap();
-        l.set(2, |e| (0..3u8).for_each(|x| e.strokes.push(stroke(x.into(), &format!("{folder}/a.png")), [0, 0], None))).unwrap();
-        l.set(2, |e| e.mask_strokes.push(stroke(7.0, &format!("{folder}/b.png")), [0, 0], None)).unwrap();
+        l.set(1, |e| e.strokes.push(painted(stroke(9.0, &format!("{folder}/a.png"))))).unwrap();
+        l.set(2, |e| (0..3u8).for_each(|x| e.strokes.push(painted(stroke(x.into(), &format!("{folder}/a.png")))))).unwrap();
+        l.set(2, |e| e.mask_strokes.push(painted(stroke(7.0, &format!("{folder}/b.png"))))).unwrap();
         l
     }
 
@@ -300,11 +327,11 @@ mod tests {
 
         // One stroke more is still on the way; another one is not, but the moment before it is.
         let mut more = want.clone();
-        more.set(2, |e| e.strokes.push(stroke(5.0, "x"), [0, 0], None)).unwrap();
+        more.set(2, |e| e.strokes.push(painted(stroke(5.0, "x")))).unwrap();
         assert_eq!(read_bytes(&bytes, &more, Depth::U8).unwrap().len(), 4);
         let mut other = Layers::of_image("a.png");
         other.add(abyss_hadal_port_raster::Content::pixels([0, 0]), "", -1, 0).unwrap();
-        other.set(2, |e| [0.0, 1.5, 2.0].map(|x| e.strokes.push(stroke(x, "a.png"), [0, 0], None)).iter().for_each(drop)).unwrap();
+        other.set(2, |e| [0.0, 1.5, 2.0].map(|x| e.strokes.push(painted(stroke(x, "a.png")))).iter().for_each(drop)).unwrap();
         let got = read_bytes(&bytes, &other, Depth::U8).unwrap();
         assert_eq!(got.iter().map(|(_, s, _)| s.len()).collect::<Vec<_>>(), [1]);
     }

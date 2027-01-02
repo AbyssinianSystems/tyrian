@@ -4,6 +4,7 @@ Versions of Tyrian's commands, newest first. A bump is a planned change: hadal A
 
 | Version | Class | Change |
 | --- | --- | --- |
+| 8 | additive | Selecting a part of the canvas: `tyrian.select_rectangle`, `tyrian.select_ellipse`, `tyrian.select_lasso`, `tyrian.select_all`, `tyrian.select_none`, `tyrian.invert_selection`, `tyrian.feather_selection`, `tyrian.grow_selection`, `tyrian.shrink_selection`, `tyrian.select_mask`, `tyrian.mask_from_selection`. `tyrian.fill` puts a colour on a layer or its mask. `tyrian.add_fill_layer` gets a mask if something is selected. Nothing to upgrade: files pinned at 1 to 7 select nothing, and run as before. |
 | 7 | additive | `tyrian.place_image` adds a picture file as a layer. Nothing to upgrade: files pinned at 1 to 6 run as before. |
 | 6 | additive | Copies, merging and locks: `tyrian.duplicate_layer`, `tyrian.merge_down`, `tyrian.merge_layers`, `tyrian.merge_group`, `tyrian.flatten`, `tyrian.set_layer_locked`, `tyrian.set_transparency_locked`. Several layers in one step: `tyrian.group_layers`, `tyrian.remove_layers`, `tyrian.move_layers`, `tyrian.move_layers_by`, `tyrian.set_layers_visible`, and a `how` parameter on `tyrian.select_layer`. Nothing to upgrade: files pinned at 1 to 5 run as before. |
 | 5 | additive | The whole image: `tyrian.crop`, `tyrian.resize_canvas`, `tyrian.resize_image`, `tyrian.rotate_image`, `tyrian.flip_image`. `tyrian.reset_layer` goes back to where those put a layer. Nothing to upgrade: files pinned at 1 to 4 run as before. |
@@ -57,6 +58,15 @@ What holds for all of them:
 - `tyrian.resize_image` keeps the proportions when only one of `width` and `height` is given.
 - `tyrian.rotate_image` makes the canvas as large as the turned picture needs. The corners are empty.
 - A canvas has at least one pixel and at most 134 megapixels.
+- A selection is a part of the canvas, in whole or in part for each pixel (hadal ADR-069). Strokes and fills change a pixel as much as it is selected. Without a selection they can change all of it. Which layer is selected is something else.
+- Each change of the selection is a step of the history. A stroke keeps to what was selected when it was painted, also when the selection changes later.
+- `how` joins a shape with what is selected: `replace` (the default), `add`, `subtract` or `intersect`. Without a selection, `subtract` takes from the whole canvas, and `add` and `intersect` select the shape.
+- `points` of `tyrian.select_lasso` are the corners, such as `10,10 90,10 50,80`: 3 to 32,768 of them, in canvas pixels. The last one joins the first.
+- `tyrian.feather_selection` fades the edge over `radius` pixels to each side. `tyrian.grow_selection` and `tyrian.shrink_selection` move it by `radius`. The edge of the canvas is not an edge of the selection. A radius is at most 500, and large ones take seconds on a large picture.
+- `tyrian.mask_from_selection` adds a mask that shows what is selected, and hides the rest. `tyrian.select_mask` selects what a layer's mask shows now, as much as it shows it, also when the mask is off.
+- `tyrian.fill` covers the canvas or what is selected of it, and follows the same rules as a stroke: for masks, for locks, and for layers that are scaled or turned. A colour with an alpha goes on in part.
+- `tyrian.crop` and the other commands for the whole image drop the selection.
+- If a step leaves no pixel selected, its message says so: paint then changes nothing.
 - Colours are sRGB. In a linear-light document they are converted. In one with another colour profile the numbers are used as they are, which is a little off.
 - An edit the engine could not take, such as clipping the lowest layer, is refused and changes nothing.
 

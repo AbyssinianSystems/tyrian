@@ -7,6 +7,7 @@ use crate::commands::{PASS_THROUGH, blend_name};
 use crate::moving::{Base, Change, transform_of};
 use crate::painting::Place;
 use crate::painting::Strokes;
+use crate::selecting::Region;
 use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId, MAX_PIXELS, Mask, MaskStep, Plane};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -141,6 +142,8 @@ pub struct Layers {
     source: Arc<Source>,
     /// How large the canvas is. `None`: as large as the opened image.
     pub(crate) canvas: Option<[u32; 2]>,
+    /// What of the canvas is selected, so that paint stays in it. `None`: no selection, all can be painted.
+    pub(crate) region: Option<Region>,
     /// The next new layer's id. Undoing an addition gives its id back, so commands that replay the
     /// edits still name the right layers.
     next: u64,
@@ -160,7 +163,16 @@ impl Layers {
         let background = Entry { strokes: Strokes::on_image(), ..Entry::new("Background".into(), layer) };
         let source = Arc::new(Source { path: source.into(), size: OnceLock::new() });
         let entries = Arc::new(vec![background]);
-        Layers { entries, source, canvas: None, next: BACKGROUND.0 + 1, selected: Some(BACKGROUND), also: vec![], on_mask: false }
+        Layers {
+            entries,
+            source,
+            canvas: None,
+            region: None,
+            next: BACKGROUND.0 + 1,
+            selected: Some(BACKGROUND),
+            also: vec![],
+            on_mask: false,
+        }
     }
 
     /// How large the canvas is, if that was ever changed. If not, it is as large as the opened image.
@@ -192,6 +204,8 @@ impl Layers {
         let mut done = Ok(());
         self.change(|entries| done = entries.iter_mut().try_for_each(|e| change.apply(&mut e.layer, &mut e.base, true).map(drop)))?;
         done?;
+        // It does not follow the picture.
+        self.region = None;
         self.canvas = Some(size.map(|v| v as u32));
         Ok(())
     }
